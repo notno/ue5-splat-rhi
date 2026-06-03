@@ -1,0 +1,37 @@
+// Step (b) of Option 3 plumbing — gamma-space OVER composite of SplatRT onto
+// the post-tonemap scene color. Fired from SubscribeToPostProcessingPass(
+// EPostProcessingPass::Tonemap) so the input scene color is already tonemapped.
+// SplatRT contributions blend in as if Kerbl's reference rasterizer wrote
+// them — premultiplied, gamma space, no double sRGB encode.
+//
+// Math: final.rgb = splat.rgb + scene.rgb * (1 - splat.a)
+//                    (Porter-Duff OVER with premultiplied source)
+//
+// Signature note: TEXCOORD0 is float4 UVAndScreenPos (UV.xy, ScreenPos.zw) per
+// the FScreenPassVS vertex-shader contract; the PSO link fails if PS input
+// declares anything narrower. Stereo input slot must also be declared even when
+// the project isn't stereo, to match the VS output layout exactly.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D    SplatRTTexture;
+SamplerState SplatRTSampler;
+
+Texture2D    SceneColorTexture;
+SamplerState SceneColorSampler;
+
+void MainPS(
+    noperspective float4 UVAndScreenPos : TEXCOORD0,
+    FStereoPSInput       StereoInput,
+    float4               SvPosition     : SV_POSITION,
+    out float4           OutColor       : SV_Target0)
+{
+    const float2 UV = UVAndScreenPos.xy;
+
+    const float4 Splat = Texture2DSample(SplatRTTexture,    SplatRTSampler,    UV);
+    const float4 Scene = Texture2DSample(SceneColorTexture, SceneColorSampler, UV);
+
+    OutColor.rgb = Splat.rgb + Scene.rgb * (1.0f - Splat.a);
+    OutColor.a   = 1.0f;
+}

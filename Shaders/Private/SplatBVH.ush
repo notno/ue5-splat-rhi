@@ -1,0 +1,118 @@
+// Median-split BVH over the skeleton edge list — O(log NumEdges) SDF march.
+// Replaces the O(NumEdges) per-SDF-eval linear loop with O(log NumEdges)
+// stack-based descent. Each internal node holds an AABB and child indices;
+// each leaf node holds an AABB and a single edge index.
+//
+// Layout (packed into a Buffer<float4>, two float4 per node):
+//   node[2*i + 0].xyz = AABB.Min;  node[2*i + 0].w = asfloat(LeftChildIdx)
+//   node[2*i + 1].xyz = AABB.Max;  node[2*i + 1].w = asfloat(RightChildIdx_OR_EdgeIdx)
+// LeftChildIdx == -1 marks a leaf; in that case the right slot stores the edge index.
+// Root is always node index 0. NumBVHNodes == 2*NumEdges - 1 for the median-split builder.
+//
+// Required in scope at use site:
+//   Buffer<float4>  BVHNodes;
+//   uint            NumBVHNodes;
+//   Buffer<float4>  SkeletonEdgesA;   // (A.xyz, ThicknessMultiplier)
+//   Buffer<float4>  SkeletonEdgesB;   // (B.xyz, _)
+//   uint            NumEdges;
+// BumpRadius comes from the SplatSim uniform buffer (SplatSimParams.h). The smin
+// K is passed in by the caller — SDFBakeCS passes SplatSim.BevelSmoothness; live
+// callers (Skeleton_SDF in SplatSDF.ush) pass SplatSim.JointsSmoothness.
+
+#pragma once
+
+#define SPLAT_BVH_STACK_SIZE 32   // depth budget; median-split depth ~ log2(NumEdges), 32 => 4.3B edges (>> realistic ~1e4). Push is guarded (SP+2<=SIZE), so an impossible overflow drops a subtree gracefully — never an OOB write.
+
+// Distance from a point to an axis-aligned bounding box (zero if inside).
+float SplatBVH_AABBDistance(float3 P, float3 BMin, float3 BMax)
+{
+    float3 Outside = max(max(BMin - P, P - BMax), 0.0);
+    return length(Outside);
+}
+
+// Single-capsule SDF (matches the pre-BVH SplatSDF.ush implementation).
+float SplatBVH_CapsuleSDF(float3 P, float3 A, float3 B, float R)
+{
+    const float3 PA = P - A;
+    const float3 BA = B - A;
+    const float  H  = saturate(dot(PA, BA) / max(dot(BA, BA), 1e-12));
+    return length(PA - BA * H) - R;
+}
+
+// IQ polynomial smooth-min reduction.
+float SplatBVH_SMin(float a, float b, float K)
+{
+    const float Delta = max(K - abs(a - b), 0.0) / K;
+    return min(a, b) - K * 0.25 * Delta * Delta;
+}
+
+// Traverse the BVH from the root, accumulating smoothmin'd capsule SDF for
+// every edge whose AABB is plausibly within the smoothmin's influence radius.
+// Conservative skip: any subtree whose AABB is farther than (Accum + K +
+// MaxCapsuleRadius) from P cannot contribute to the final smoothmin, since
+// the IQ polynomial smoothmin degenerates to hard min once |a - b| > K. The K
+// is passed in so the bake (BevelSmoothness) and live (JointsSmoothness) call
+// sites stay decoupled.
+float SplatBVH_SDF(float3 P, float K)
+{
+    if (NumBVHNodes == 0u || NumEdges == 0u)
+    {
+        return 1e10;
+    }
+
+    // Conservative max edge radius. ThicknessMultiplier ≤ ~1 for the typical
+    // skeleton, but in principle the buffer's .w can be arbitrary; using
+    // BumpRadius alone underestimates slightly, but the skip is conservative
+    // by adding K so it stays correct unless thickness >> 1.
+    const float MaxEdgeR = SplatSim.BumpRadius;
+    const float SkipPad  = K + MaxEdgeR;
+
+    float Accum = 1e10;
+    int   Stack[SPLAT_BVH_STACK_SIZE];
+    int   SP = 0;
+    Stack[SP++] = 0;
+
+    [loop] while (SP > 0)
+    {
+        const int NodeIdx = Stack[--SP];
+        const float4 N0 = BVHNodes[NodeIdx * 2 + 0];
+        const float4 N1 = BVHNodes[NodeIdx * 2 + 1];
+        const float3 BMin  = N0.xyz;
+        const float3 BMax  = N1.xyz;
+        const int    Left  = asint(N0.w);
+        const int    Right = asint(N1.w);
+
+        const float AABBDist = SplatBVH_AABBDistance(P, BMin, BMax);
+        // Conservative skip: too far to contribute via smoothmin to current best.
+        if (AABBDist > Accum + SkipPad)
+        {
+            continue;
+        }
+
+        if (Left == -1)
+        {
+            // Leaf — evaluate edge and merge into Accum.
+            const int EdgeIdx = Right;
+            if (EdgeIdx >= 0 && (uint)EdgeIdx < NumEdges)
+            {
+                const float4 EA = SkeletonEdgesA[EdgeIdx];
+                const float4 EB = SkeletonEdgesB[EdgeIdx];
+                const float  R  = EA.w * SplatSim.BumpRadius;
+                const float  D  = SplatBVH_CapsuleSDF(P, EA.xyz, EB.xyz, R);
+                Accum = (Accum >= 1e9) ? D : SplatBVH_SMin(Accum, D, K);
+            }
+        }
+        else
+        {
+            // Push children. Order doesn't matter for correctness — conservative
+            // skip handles pruning. Sorted front-to-back would be tighter; defer.
+            if (SP + 2 <= SPLAT_BVH_STACK_SIZE)
+            {
+                Stack[SP++] = Left;
+                Stack[SP++] = Right;
+            }
+        }
+    }
+
+    return Accum;
+}

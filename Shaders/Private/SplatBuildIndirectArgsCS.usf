@@ -1,0 +1,15 @@
+// Tiny dispatch: reads VisibleCount, writes InstanceCount into IndirectArgs[1].
+// IndirectArgs layout (DrawIndexedIndirect): IndexCountPerInstance,
+// InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation.
+// We only update InstanceCount each frame — [0] is fixed at 6 (one quad).
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> VisibleCount;
+RWBuffer<uint>         IndirectArgs;
+
+[numthreads(1, 1, 1)]
+void MainCS()
+{
+    IndirectArgs[1] = VisibleCount[0];
+}

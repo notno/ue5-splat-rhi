@@ -1,0 +1,141 @@
+// Option 2 (depth-aware drop): per-splat per-tile count + bucket histogram.
+//
+// Same AABB iteration as SplatRHI_TileAssign.usf's COUNT_ONLY pass, but ALSO
+// increments a per-tile depth histogram. SplatRHI_TileCutoff.usf later reads
+// the histogram to compute a per-tile keep-threshold that depth-consistently
+// drops the far-most contributions across tile boundaries — which removes the
+// non-deterministic InterlockedAdd race that produces the grid pattern at
+// high MaxTilesPerSplatBudget.
+//
+// Bucket encoding (NUM_BUCKETS = 64):
+//   DepthKey = 0xFFFFFFFF - asuint(z) (back-to-front sort idiom)
+//   Bucket = floor((DepthKey - MinKey) / (MaxKey - MinKey) * (NUM_BUCKETS - 1))
+//   Bucket 0   = farthest splat (min DepthKey, large z, blended first)
+//   Bucket 63  = closest  splat (max DepthKey, small z, blended last)
+// Cutoff scan keeps high buckets (close) first.
+//
+// Min/Max are computed in a pre-pass (SplatRHI_DepthMinMax.usf) — bucketing
+// by the top bits of DepthKey directly fails for typical scenes because the
+// float bit-pattern's high bits are constant across narrow depth ranges
+// (all splats collapse into one bucket → cutoff drops everything → black).
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef NUM_BUCKETS
+#define NUM_BUCKETS 64
+#endif
+
+Buffer<float> ProjectedData;
+Buffer<uint>  VisibleIndices;
+Buffer<uint>  DepthKeys;
+
+RWStructuredBuffer<uint> TileSplatCounts;
+RWStructuredBuffer<uint> TileDepthHist;
+StructuredBuffer<uint>   DepthMinMax;     // [0] = MinKey (far), [1] = MaxKey (close)
+
+uint  NumSplats;
+int   TileSize;
+int2  TileGridSize;
+uint  MaxTilesPerSplatBudget;
+int   MaxTilesPerSplatRadius;
+int   AspectClamp;             // 0 = square clamp (legacy), 1 = aspect-aware rectangle
+float FocalLengthX;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= NumSplats) return;
+
+    const uint DepthKey = DepthKeys[i];
+    if (DepthKey == 0xFFFFFFFFu) return;
+
+    const uint SplatIdx = VisibleIndices[i];
+    const float ScreenX     = ProjectedData[SplatIdx * 9 + 0];
+    const float ScreenY     = ProjectedData[SplatIdx * 9 + 1];
+    const float Depth       = ProjectedData[SplatIdx * 9 + 2];
+    const float WorldExtent = ProjectedData[SplatIdx * 9 + 7];
+
+    if (ScreenX < 0.0f || ScreenY < 0.0f || Depth <= 0.0f || WorldExtent <= 0.0f) return;
+
+    const float HalfExtentPxMax = WorldExtent * FocalLengthX / Depth;
+    if (HalfExtentPxMax <= 0.0f) return;
+
+    // Recover tight per-axis pixel half-extents from the projection pass's
+    // stored normalized inverse covariance. See SplatRHI_PairGen.usf for the
+    // full derivation. Same math, kept in sync across all three tile-assign
+    // shaders (PairGen / TileAssign / TileHistogram).
+    const float QuadSpan2 = HalfExtentPxMax * HalfExtentPxMax;
+    const float invUUN    = ProjectedData[SplatIdx * 9 + 4];
+    const float invUVN    = ProjectedData[SplatIdx * 9 + 5];
+    const float invVVN    = ProjectedData[SplatIdx * 9 + 6];
+    const float invUUPx   = invUUN / QuadSpan2;
+    const float invUVPx   = invUVN / QuadSpan2;
+    const float invVVPx   = invVVN / QuadSpan2;
+    const float detInv    = invUUPx * invVVPx - invUVPx * invUVPx;
+    const float det2DPx   = 1.0f / max(detInv, 1e-12f);
+    const float covUUPx   = invVVPx * det2DPx;
+    const float covVVPx   = invUUPx * det2DPx;
+    const float HalfExtentXPx = 3.0f * sqrt(max(covUUPx, 0.0f));
+    const float HalfExtentYPx = 3.0f * sqrt(max(covVVPx, 0.0f));
+
+    const float2 Center = float2(ScreenX, ScreenY);
+
+    int2 MinTile = clamp(
+        int2(floor(float2(Center.x - HalfExtentXPx, Center.y - HalfExtentYPx) / float(TileSize))),
+        int2(0, 0), TileGridSize - int2(1, 1));
+    int2 MaxTile = clamp(
+        int2(floor(float2(Center.x + HalfExtentXPx, Center.y + HalfExtentYPx) / float(TileSize))),
+        int2(0, 0), TileGridSize - int2(1, 1));
+
+    const int2 ExtentTiles = MaxTile - MinTile + int2(1, 1);
+    if (uint(ExtentTiles.x * ExtentTiles.y) > MaxTilesPerSplatBudget)
+    {
+        int2 CenterTile;
+        int  Rx, Ry;
+        if (AspectClamp != 0)
+        {
+            // Aspect-aware rectangle around the AABB midpoint (matches PairGen):
+            // split the budget by the splat's pixel aspect so anisotropic splats
+            // reach along their long axis. Aspect capped to [1/8, 8].
+            CenterTile = (MinTile + MaxTile) / 2;
+            const float Aspect = clamp(HalfExtentXPx / max(HalfExtentYPx, 1e-4f), 0.125f, 8.0f);
+            const float Bf = (float)MaxTilesPerSplatBudget;
+            Rx = max((int)floor((sqrt(Bf * Aspect) - 1.0f) * 0.5f), 0);
+            Ry = max((int)floor((sqrt(Bf / Aspect) - 1.0f) * 0.5f), 0);
+        }
+        else
+        {
+            CenterTile = int2(Center / float(TileSize));   // legacy screen centroid
+            Rx = MaxTilesPerSplatRadius;
+            Ry = MaxTilesPerSplatRadius;
+        }
+        MinTile = clamp(
+            max(MinTile, CenterTile - int2(Rx, Ry)),
+            int2(0, 0), TileGridSize - int2(1, 1));
+        MaxTile = clamp(
+            min(MaxTile, CenterTile + int2(Rx, Ry)),
+            int2(0, 0), TileGridSize - int2(1, 1));
+    }
+
+    // Normalize DepthKey into [0, NUM_BUCKETS-1] using the per-frame min/max.
+    // Float math avoids uint32 overflow when (MaxKey - MinKey) is large (up to
+    // ~2^32). 23-bit mantissa precision is ample for 6-bit bucket indices.
+    // Same calculation in SplatRHI_TileAssign.usf's gated WRITE so the histogram
+    // and the gate agree on bucket assignment.
+    const uint MinKey = DepthMinMax[0];
+    const uint MaxKey = DepthMinMax[1];
+    const float Range = max(float(MaxKey) - float(MinKey), 1.0f);
+    const float Norm  = saturate((float(DepthKey) - float(MinKey)) / Range);
+    const uint  Bucket = (uint)min(floor(Norm * (float)(NUM_BUCKETS - 1)), (float)(NUM_BUCKETS - 1));
+
+    for (int ty = MinTile.y; ty <= MaxTile.y; ++ty)
+    {
+        for (int tx = MinTile.x; tx <= MaxTile.x; ++tx)
+        {
+            const uint TileIdx = uint(ty * TileGridSize.x + tx);
+            InterlockedAdd(TileSplatCounts[TileIdx], 1u);
+            InterlockedAdd(TileDepthHist[TileIdx * (uint)NUM_BUCKETS + Bucket], 1u);
+        }
+    }
+}

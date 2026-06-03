@@ -1,0 +1,35 @@
+// Option 2 (depth-aware drop) Pass 0: per-splat min/max DepthKey reduction.
+//
+// Atomic-min/max over all non-culled DepthKeys into a 2-element buffer.
+// SplatRHI_TileHistogram.usf reads this to normalize DepthKey into bucket
+// indices, ensuring the 64-bucket histogram spans the actual scene depth
+// range rather than the float bit-pattern's top 6 bits (which for a typical
+// scene with depths in a narrow octave range are CONSTANT, collapsing the
+// histogram into one bucket → cutoff kills everything → black render).
+//
+// Layout: DepthMinMax[0] = min DepthKey across visible splats (farthest)
+//         DepthMinMax[1] = max DepthKey across visible splats (closest)
+// Initial state expected (cleared by caller):
+//         DepthMinMax[0] = 0xFFFFFFFE (atomic-min sentinel; 0xFFFFFFFF is the
+//                                       cull marker so we use 0xFFFFFFFE)
+//         DepthMinMax[1] = 0x00000000 (atomic-max sentinel)
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<uint>             DepthKeys;
+RWStructuredBuffer<uint> DepthMinMax;
+
+uint NumSplats;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= NumSplats) return;
+
+    const uint DepthKey = DepthKeys[i];
+    if (DepthKey == 0xFFFFFFFFu) return;  // skip cull-sentinel splats
+
+    InterlockedMin(DepthMinMax[0], DepthKey);
+    InterlockedMax(DepthMinMax[1], DepthKey);
+}

@@ -1,0 +1,936 @@
+// Repulsion + adaptive-radius homeostasis + SDF tangent projection + Newton
+// re-projection. Port of NS_LomasOnSphere Repulsion scratch module.
+// The algorithmic heart of Lomas-style mesh growth: each particle
+// adapts its repulsion radius toward a target neighbor count, repels along
+// the SDF tangent plane, integrates with damping, then re-projects via
+// Newton iterations onto the SDF iso-surface.
+//
+// This pass is also the position writer — packs the post-RD Activator value
+// into Position.w for VF-side size modulation.
+
+#include "/Engine/Public/Platform.ush"
+// SplatSim uniform buffer (FSplatSimParams). Hand-authored global shaders must
+// include the generated declaration explicitly — it is not auto-injected. Must
+// precede the SplatSDF/SplatBVH includes below, which also read SplatSim.*.
+#include "/Engine/Generated/UniformBuffers/SplatSim.ush"
+
+RWBuffer<float4>        Positions;
+RWBuffer<float4>        Velocities;
+RWBuffer<float4>        SurfaceNormalsWrite;  // SDF gradient at projected position; consumed by VF for OrientToSurface
+Buffer<float>           ActivatorRead;     // for .w viz packing
+Buffer<float>           RepulsionRadiusRead;
+RWBuffer<float>         RepulsionRadiusWrite;
+Buffer<float>           NeighborCountRead;
+RWBuffer<float>         NeighborCountWrite;
+RWBuffer<float>         NeighborCountRenderWrite;  // render-side mirror of NSmoothed; consumed by VF for ColorFromNeighborCount
+RWBuffer<float>         CustomDataWrite;           // 8 floats/particle; consumed by VF as nointerpolation interpolants
+#define SPLAT_CUSTOM_DATA_STRIDE 8
+// Covariance EMA state: (Muu, Muv, Mvv, _) per particle in the splat's tangent
+// frame at MyPosition. Linear average means averaging the symmetric matrix
+// itself, not the eigendecomposition — sidesteps θ wraparound.
+Buffer<float4>          MomentsRead;
+RWBuffer<float4>        MomentsWrite;
+StructuredBuffer<int>   CellCounts;
+StructuredBuffer<int>   CellSlots;
+uint3                   Grid_NumCells;
+uint                    Grid_MaxN;
+float4x4                Grid_SimToUnit;
+uint                    NumSplats;
+float                   DeltaTime;
+// BumpRadius, RepulsionRadius{Base,Min,Max}, TargetNeighborCount, RAdaptRate, NSmoothRate,
+// RepulsionStrength, Damping, SigmaSmoothRate, AnisotropyFloor, bVoronoiFillMode,
+// bWriteNewtonResidual, bReuseSurfaceN, BevelSmoothness/JointsSmoothness/ProjectionBandWidth,
+// bEnableFade, FadeRate all come from the SplatSim uniform buffer (SplatSimParams.h).
+// Referenced as SplatSim.<Name> below.
+uint                    bStaticAssetMode;      // 1 = promoted static PLY. CustomData[0..6] holds PLY render data (f_dc/opacity/sigma) read by the projection pass; RepulsionCS must NOT overwrite those slots with sim state-viz (doing so zeroed opacity -> invisible splats).
+
+// Skeleton edge buffers — two float4 per edge: (A.xyz, ThicknessMultiplier) + (B.xyz, _).
+// Consumed by the runtime SDF in SplatSDF.ush which loops over [0, NumEdges).
+// The live smin K is SplatSim.JointsSmoothness; the projection band half-width is
+// SplatSim.ProjectionBandWidth (formerly kR = SmoothMinK · ProjBandReach).
+Buffer<float4>          SkeletonEdgesA;
+Buffer<float4>          SkeletonEdgesB;
+Buffer<float4>          BVHNodes;       // BVH-over-edges. Empty if NumBVHNodes==0 (linear fallback in SplatSDF.ush).
+uint                    NumBVHNodes;
+uint                    NumEdges;
+// Skeleton node positions + per-node density accumulator for chemotactic-bias growth.
+Buffer<float4>          SkeletonNodePositions;
+RWBuffer<uint>          NodeDensityWrite;
+uint                    NumNodes;
+
+// PLY convex-hull SDF (SplatGrowth/PLYHull). Packed (dir.xyz, h.w) per direction;
+// length ConvexHullK. SDFSource selects which SDF SDF_AT() routes to:
+//   0 = skeleton (default; BVH or linear fallback per NumBVHNodes)
+//   1 = convex hull (max over K supporting half-spaces)
+//   2 = baked SDF volume (SplatGrowth/SphereUnion Step b.5; trilinear over SDFVolume)
+//   3 = smin(volume, skeleton) — branch-out union (berry floor + seed/growing skeleton)
+Buffer<float4>          ConvexHullData;
+uint                    ConvexHullK;
+uint                    SDFSource;
+
+// PLY sphere-union baked SDF volume (SplatGrowth/SphereUnion Step b.5). Dense grid
+// of SDF samples, row-major (x fastest), sampled via manual trilinear in SDF_AT.
+Buffer<float>           SDFVolume;
+uint3                   SDFVolumeDims;     // .x == 0 => path inactive
+float3                  SDFVolumeMin;
+float3                  SDFVolumeInvCell;
+
+// FadeConform: Fade — per-splat fade classifier flag (1 = big/bright,
+// dissolve in place; 0 = keep + conform). Always-bound typed buffer (zero for every
+// splat in sim mode / when unclassified). bEnableFade is the master toggle; FadeRate
+// is opacity-units/second (= 1 / FadeDurationSeconds).
+Buffer<uint>            FadeFlags;
+// bEnableFade + FadeRate come from the SplatSim uniform buffer.
+
+// SplatGrowth/FadeConform — conform pacing. The Newton loop below projects
+// fully onto the iso-surface each frame, DeltaTime-independent, so an interior
+// splat snaps to the surface in a handful of frames (too fast to watch). When
+// ConformSpeed > 0 (units/sec) the per-frame Newton displacement is clamped to
+// ConformSpeed*DeltaTime so far splats march in at a constant, watchable speed.
+// Volume + union paths (SDFSource 2/3). <= 0 disables (instant snap, original).
+float                   ConformSpeed;
+
+// SplatGrowth/FadeConform FadeConform: Gated Projection — Gated Falloff Projection. Frozen original PLY
+// positions are the lerp anchor; the three knobs control how much / how far each
+// splat travels from its home toward the smin surface as the skeleton reaches it.
+// Active only on the static union path (bStaticAssetMode && SDFSource==3 &&
+// bGatedProjection); always-bound (OriginalPositions is zero in sim mode).
+Buffer<float4>          OriginalPositions;  // xyz = original PLY position (sim-local, matches the bake)
+uint                    bGatedProjection;   // master toggle (CVar r.SplatRHI.GatedProjection)
+float                   ProjFalloffExp;     // falloff curve exponent p (>=0); t = smoothstep(+kR,-kR,g)^p
+// Projection band half-width kR is SplatSim.ProjectionBandWidth (absolute, world cm).
+
+// SplatGrowth FadeConform: Branch Coverage — Branch Coverage. Reserve splats activated onto growing
+// skeleton edges (indices [BranchSplatStart, ActiveSplatCount) of the buffer) cover
+// the new tube surface the original berry skin can't reach. Slots
+// [ActiveSplatCount, NumSplats) are dormant (not yet activated). BranchSplatStart =
+// the imported PLY count in static mode; the feature is opt-in via Max Num Splats >
+// PLY count (otherwise BranchSplatStart == NumSplats and this block never fires).
+uint                    BranchSplatStart;   // first reserve slot (= NumInitialActiveAtSpawn)
+uint                    ActiveSplatCount;   // high-water activation cursor (= NextFreeReserveIdx)
+// (BranchSplatSigma removed — Branch shape: static moved branch splats onto the standard Scales/
+// Rotations path, written at activation in ActivateReserves_RT.)
+
+// SplatGrowth/FadeConform FadeConform: Branch Coverage — Branch Coverage appearance pass.
+// Mode picks the per-splat color source:
+//   0 = magenta (diagnostic, default; preserves original behaviour)
+//   1 = inherited (nearest-PLY DC sampled at activation, sits in BranchInheritedColorRead)
+//   2 = stem palette (uniform StemColor, broadcast to every branch splat)
+//   3 = lerp(inherited, stem, t) where t = saturate(Vol / BranchColorTransitionDist) —
+//       at the berry skin (Vol ~ 0) splats read as inherited, well outside (Vol large +)
+//       they read as stem. Buried opacity-gate culls Vol < -kR before this matters.
+// BranchInheritedColor is indexed by (i - BranchSplatStart); written by BranchInheritColorCS
+// once per activation batch and persisted across frames.
+Buffer<float4>          BranchInheritedColorRead;
+uint                    BranchColorMode;
+float3                  StemColor;                 // raw Kerbl f_dc encoding (decoded by VF: 0.5 + SH_C0*f_dc)
+float                   BranchColorTransitionDist; // world units; >0. Smaller = sharper transition.
+
+// SplatGrowth/FadeConform engagement-weighted Lomas. The per-splat Engagement
+// in [0,1] (written by SplatComputeEngagementCS) gates participation in the
+// repulsion sweep: each pair contribution is scaled by min(self, neighbor),
+// the Verlet velocity update is scaled by self, and the Newton displacement is
+// lerped by self. Pristine PLY splats (Engagement = 0) stay put; splats fully
+// on the smin surface (Engagement = 1) get full Lomas. Master toggle bypasses
+// the FadeConform: Gated Projection + FadeConform: Branch Coverage early returns and routes everyone through the cell sweep.
+Buffer<float>           EngagementRead;
+uint                    bFalloffGatedRepulsion;
+
+#include "/SplatRHI/Private/SplatNeighborGrid.ush"
+#include "/SplatRHI/Private/SplatSDF.ush"
+
+// pow(x, p) with a uniform-branch fast path. ProjFalloffExp is a dispatch
+// uniform (default 1.0); when p == 1 the pow (an exp2/log2 pair) is elided to
+// identity under uniform control flow. Result differs from pow(x, 1) by <=1 ULP
+// (the exp2(log2(x)) round-trip), invisible on an opacity weight.
+float SplatFalloffPow(float x, float p) { return (p == 1.0) ? x : pow(x, p); }
+
+// Branch-splat DC color resolver. SplatIdx must be in [BranchSplatStart, ActiveSplatCount);
+// Vol is the signed volume SDF at the splat's final position (negative = inside berry,
+// positive = outside). See the BranchColorMode/StemColor declarations above for the mode
+// table. Magenta value matches the pre-appearance-pass debug encoding (decodes via
+// 0.5 + SH_C0*f_dc in the VF to pure magenta).
+float3 ResolveBranchSplatDC(uint SplatIdx, float Vol)
+{
+    if (BranchColorMode == 0u)
+    {
+        return float3(1.7725, -1.7725, 1.7725);
+    }
+    const float3 Inherited = BranchInheritedColorRead[SplatIdx - BranchSplatStart].rgb;
+    if (BranchColorMode == 1u) return Inherited;
+    if (BranchColorMode == 2u) return StemColor;
+    // Mode 3: Vol-driven lerp from inherited (berry skin) to stem (well outside).
+    const float t = saturate(Vol / max(BranchColorTransitionDist, 1e-3));
+    return lerp(Inherited, StemColor, t);
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint MyExecIndex = DTid.x;
+    if (MyExecIndex >= NumSplats) return;
+
+    const float4 PosIn          = Positions[MyExecIndex];
+    const float3 MyPosition     = PosIn.xyz;
+    const float3 MyVelocity     = Velocities[MyExecIndex].xyz;
+    const float  MyRepulsionRadius = RepulsionRadiusRead[MyExecIndex];
+    const float  MyNeighborCount   = NeighborCountRead[MyExecIndex];
+
+    // ----- FadeConform: Fade — Fade -----
+    // Flagged (big/bright) splats dissolve in place: skip repulsion + Newton
+    // entirely, hold position fixed, and ramp opacity toward 0. The opacity lives
+    // in two lanes that started equal at init (Positions.w = CustomData[3] = PLY
+    // opacity): .w is the SplatProjectCS cull gate (w<=0 → culled), CustomData[3]
+    // is the rendered alpha. Ramp both together for a true alpha fade with a cull
+    // backstop. .w doubles as the persistent ramp accumulator (read top, written
+    // bottom). FadeConform: Gate keeps these out of the neighbor grid so they don't shove
+    // the conforming survivors as they collapse.
+    if (SplatSim.bEnableFade != 0u && FadeFlags[MyExecIndex] != 0u)
+    {
+        const float NewW = max(PosIn.w - SplatSim.FadeRate * DeltaTime, 0.0);
+        Positions[MyExecIndex]  = float4(MyPosition, NewW);
+        Velocities[MyExecIndex] = float4(0, 0, 0, 0);
+        // Targeted exception to the bStaticAssetMode color guard further down:
+        // only the opacity slot, only for fading splats.
+        CustomDataWrite[MyExecIndex * SPLAT_CUSTOM_DATA_STRIDE + 3] = NewW;
+        return;
+    }
+
+    // Engagement-weighted Lomas participation. Default 1.0 when the master is off
+    // or the pre-pass hasn't been dispatched, so the existing repulsion path is
+    // byte-for-byte unchanged. When master is on, the pre-pass writes [0,1] based
+    // on the smin-band discriminant — see SplatComputeEngagementCS.usf.
+    const float EngagementSelf = (bFalloffGatedRepulsion != 0u) ? saturate(EngagementRead[MyExecIndex]) : 1.0;
+
+    // ----- SplatGrowth FadeConform: Branch Coverage — Branch Coverage -----
+    // Reserve splats (index >= BranchSplatStart) are activated onto skeleton edges as
+    // the berry branches out, covering tube surface the original skin can't reach.
+    // Unlike FadeConform: Gated Projection PLY splats they have no berry "home", so they're evaluated at their
+    // CURRENT tube position rather than a frozen OPos anchor: Newton-project onto the
+    // smin surface to hug the tube/fillet, then gate opacity by how far OUTSIDE the
+    // berry the point sits. On the tube Skel(SurfPos) ~ 0, so the FadeConform: Gated Projection discriminant
+    // g = Skel - Vol reduces to -Vol here -> express the gate via Vol directly, over
+    // the SAME ProjectionBandWidth band (with the same falloff exponent) the PLY
+    // splats ride. Buried tube splats fade to opacity 0 and are culled; exposed ones
+    // light up. The gate is static per splat (Vol is the static baked berry, Skel is
+    // pinned to the splat's own tube) — temporal coverage growth comes from new edges
+    // being activated over time, not per-splat fades. (No-pop fade-in = age ramp, deferred.)
+    if (bStaticAssetMode != 0u && SDFSource == 3u && SDFVolumeDims.x > 0u && MyExecIndex >= BranchSplatStart)
+    {
+        const uint BBase = MyExecIndex * SPLAT_CUSTOM_DATA_STRIDE;
+
+        // Dormant reserve slot (not yet activated): keep parked & invisible.
+        // Engagement repulsion mode keeps this branch — a dormant slot still has
+        // no position to participate from.
+        if (MyExecIndex >= ActiveSplatCount)
+        {
+            Positions[MyExecIndex]    = float4(PosIn.xyz, 0.0);
+            Velocities[MyExecIndex]   = float4(0, 0, 0, 0);
+            CustomDataWrite[BBase + 3] = 0.0;
+            return;
+        }
+
+        // Engagement-weighted mode: just fall through to the cell sweep. The
+        // Vol-gated opacity AND the appearance-pass DC color (mode-driven, needs
+        // the final Vol for mode 3) are both set in the engagement post-hook once
+        // NewPos is finalized. Branch shape: static: σ + θ no longer carried in CustomData[+4..+7];
+        // sigma comes from Scales[idx] (written at activation), theta is gone.
+        if (bFalloffGatedRepulsion != 0u)
+        {
+            // CustomDataWrite[BBase + 0..3] all set in the post-hook at end of MainCS.
+        }
+        else
+        {
+            // Deterministic FadeConform: Branch Coverage path: Newton-project the current tube position
+            // onto the smin surface, opacity-gate by Vol(SurfPos), and exit.
+            float3 SurfPos    = PosIn.xyz;
+            float3 GradAtSurf = float3(0, 0, 1);
+            [loop] for (int it = 0; it < 3; it++)
+            {
+                const float d = SDF_AT(SurfPos);
+                {
+                    const float eps = 0.5;
+                    GradAtSurf.x = SDF_AT(SurfPos + float3(eps, 0, 0)) - SDF_AT(SurfPos - float3(eps, 0, 0));
+                    GradAtSurf.y = SDF_AT(SurfPos + float3(0, eps, 0)) - SDF_AT(SurfPos - float3(0, eps, 0));
+                    GradAtSurf.z = SDF_AT(SurfPos + float3(0, 0, eps)) - SDF_AT(SurfPos - float3(0, 0, eps));
+                    GradAtSurf /= (2.0 * eps);
+                }
+                if (abs(d) < 0.1) break;
+                const float GradSq  = max(dot(GradAtSurf, GradAtSurf), 1e-3);
+                float3      Step    = -(d / GradSq) * GradAtSurf;
+                const float StepLen = length(Step);
+                const float MaxStep = max(SplatSim.RepulsionRadiusMax, SplatSim.BumpRadius);
+                if (StepLen > MaxStep) { Step *= MaxStep / StepLen; }
+                SurfPos += Step;
+            }
+
+            // Opacity gate: Vol > +kR (outside berry) -> visible; Vol < -kR (inside) -> hidden.
+            const float kR  = max(SplatSim.ProjectionBandWidth, 1e-4);
+            const float Vol = SDFVolume_Sample(SurfPos);
+            const float Opa = SplatFalloffPow(saturate(smoothstep(-kR, kR, Vol)), max(ProjFalloffExp, 0.0));
+
+            Positions[MyExecIndex]           = float4(SurfPos, Opa);  // .w = SplatProjectCS cull gate
+            Velocities[MyExecIndex]          = float4(0, 0, 0, 0);
+            SurfaceNormalsWrite[MyExecIndex] = float4(normalize(GradAtSurf), 0);
+            const float3 DC = ResolveBranchSplatDC(MyExecIndex, Vol);
+            CustomDataWrite[BBase + 0] = DC.r;
+            CustomDataWrite[BBase + 1] = DC.g;
+            CustomDataWrite[BBase + 2] = DC.b;
+            CustomDataWrite[BBase + 3] = Opa;
+            // Branch shape: static: CustomData[+4..+7] (former σ/θ slots) no longer written —
+            // SplatProjectCS reads sigma from Scales[idx] instead.
+            return;
+        }
+    }
+
+    // ----- SplatGrowth/FadeConform FadeConform: Gated Projection — per-operand decomposition -----
+    //
+    // Each splat is anchored to its frozen original PLY position OPos. Each
+    // active "pull" operand (skeleton, affector, future capsule, future skeletal
+    // bridge, ...) contributes its own (Target, Weight) pair, independently:
+    //
+    //   Target_i — where operand i wants this splat (its closest-surface point)
+    //   Weight_i — how much operand i is pulling, in [0,1] (0 when far/inactive)
+    //
+    // The composition picks a target as the weight-weighted lerp between operand
+    // targets, and a total pull = saturate(sum of weights). The final lerps from
+    // OPos by the total pull:
+    //
+    //   target      = (skelW*skelT + affW*affT) / (skelW + affW)        // affShare blend
+    //   finalTarget = lerp(OPos, target, saturate(skelW + affW))
+    //
+    // When every weight is 0 — every operand has decided it's not pulling — the
+    // formula yields finalTarget = OPos by construction. No special-case snap
+    // branch needed; "snap back to OPos when nothing is pulling" falls out.
+    //
+    // This replaces the previous design that composed Skel and Aff via smin into
+    // a single discriminator g = smin(Skel,Aff) - Vol. That design entangled the
+    // two operands: a grown skeleton's small Skel(OPos) kept g in the smin band
+    // even when the affector had retreated, so displaced splats sat at a lerp
+    // equilibrium between OPos and the skeleton-conformed surface rather than
+    // returning to OPos. With weights isolated per operand, an operand that has
+    // retreated cannot keep another operand's weight active.
+    //
+    // Adding a new affector kind = declare another (Target, Weight) pair and
+    // fold it into the sum. The smin composition lives inside SDF_AT_NoAff still
+    // (skeleton-target Newton march onto smin(Vol, Skel)); analytic operands
+    // like the sphere affector use a closed-form closest-point and skip Newton.
+    if (bGatedProjection != 0u && bFalloffGatedRepulsion == 0u && bStaticAssetMode != 0u && SDFSource == 3u && SDFVolumeDims.x > 0u)
+    {
+        const float3 OPos    = OriginalPositions[MyExecIndex].xyz;
+        const float  Vol     = SDFVolume_Sample(OPos);
+        const float  Act     = ActivatorRead[MyExecIndex];
+        const float  kR      = max(SplatSim.ProjectionBandWidth, 1e-4);
+        const float  Falloff = max(ProjFalloffExp, 0.0);
+
+        // --- Skeleton operand. Weight from g_skel = Skel(OPos) - Vol; target is
+        //     Newton-projected onto smin(Vol, Skel) ignoring affector state. The
+        //     BVH-root fast-reject gives a cheap weight=0 for pristine splats so
+        //     the (expensive) skeleton Newton march is skipped there.
+        float  skelWeight = 0.0;
+        float3 skelTarget = OPos;
+        float3 skelNormal = float3(0, 0, 1);
+        {
+            bool bSkelFastZero = false;
+            if (NumBVHNodes > 0u)
+            {
+                const float SkelLow = SplatBVH_AABBDistance(OPos, BVHNodes[0].xyz, BVHNodes[1].xyz)
+                                      - SplatSim.BumpRadius - SplatSim.JointsSmoothness;
+                if (SkelLow - Vol >= kR)
+                {
+                    bSkelFastZero = true;  // skelWeight stays 0; skip skeleton march
+                }
+            }
+            if (!bSkelFastZero)
+            {
+                const float Skel   = Skeleton_SDF(OPos);
+                const float g_skel = Skel - Vol;
+                skelWeight = SplatFalloffPow(saturate(smoothstep(kR, -kR, g_skel)), Falloff);
+                if (skelWeight > 1e-4)
+                {
+                    // Newton onto the affector-free union surface. Seed at OPos,
+                    // converges in 3 iterations whenever skelWeight > 0 (which
+                    // means the skeleton has reached OPos's band).
+                    skelTarget = OPos;
+                    float3 grad = float3(0, 0, 1);
+                    [loop] for (int it = 0; it < 3; it++)
+                    {
+                        const float d = SDF_AT_NoAff(skelTarget);
+                        {
+                            const float eps = 0.5;
+                            grad.x = SDF_AT_NoAff(skelTarget + float3(eps, 0, 0)) - SDF_AT_NoAff(skelTarget - float3(eps, 0, 0));
+                            grad.y = SDF_AT_NoAff(skelTarget + float3(0, eps, 0)) - SDF_AT_NoAff(skelTarget - float3(0, eps, 0));
+                            grad.z = SDF_AT_NoAff(skelTarget + float3(0, 0, eps)) - SDF_AT_NoAff(skelTarget - float3(0, 0, eps));
+                            grad /= (2.0 * eps);
+                        }
+                        if (abs(d) < 0.1) break;
+                        const float GradSq  = max(dot(grad, grad), 1e-3);
+                        float3      Step    = -(d / GradSq) * grad;
+                        const float StepLen = length(Step);
+                        const float MaxStep = max(SplatSim.RepulsionRadiusMax, SplatSim.BumpRadius);
+                        if (StepLen > MaxStep) { Step *= MaxStep / StepLen; }
+                        skelTarget += Step;
+                    }
+                    skelNormal = grad;
+                }
+            }
+        }
+
+        // --- Affector operands (Capsule). Each of the NumAffectors swept segments
+        //     contributes its own (Target, Weight): weight from g_aff = Aff_i(OPos) - Vol,
+        //     target the analytic closest-point on that capsule's surface to OPos
+        //     (radial outward from the closest point on the segment axis by the
+        //     radius — no Newton). The closest axis point cp = A + BA·H reduces to A
+        //     when B == A, so a zero-length segment is the old sphere case exactly.
+        //     We accumulate the weighted target/normal sums and the total affector
+        //     weight; the compose below folds them in exactly as the single-affector
+        //     case did. Future affector kinds (skeletal bridge) add their own
+        //     (Target, Weight) into these same accumulators.
+        float  affWeightSum   = 0.0;
+        float3 affTargetAccum = float3(0, 0, 0);   // Σ w_i · target_i
+        float3 affNormalAccum = float3(0, 0, 0);   // Σ w_i · normal_i
+        [loop] for (uint ai = 0; ai < SplatSim.NumAffectors; ++ai)
+        {
+            const float4 EA = SplatSim.Affectors[ai];    // (A.xyz, radius.w)
+            const float3 A  = EA.xyz;
+            const float3 B  = SplatSim.AffectorsB[ai].xyz;
+            const float  R  = EA.w;
+
+            const float3 BA           = B - A;
+            const float  H            = saturate(dot(OPos - A, BA) / max(dot(BA, BA), 1e-12));
+            const float3 ClosestAxis  = A + BA * H;       // closest point on the segment axis
+            const float3 Delta        = OPos - ClosestAxis;
+            const float  DistFromAxis = max(length(Delta), 1e-6);
+            const float  g_aff        = (DistFromAxis - R) - Vol;
+            const float  w            = SplatFalloffPow(saturate(smoothstep(kR, -kR, g_aff)), Falloff);
+            if (w > 1e-4)
+            {
+                const float3 OutwardRadial = Delta / DistFromAxis;
+                affWeightSum   += w;
+                affTargetAccum += w * (ClosestAxis + OutwardRadial * R);
+                affNormalAccum += w * OutwardRadial;
+            }
+        }
+
+        // --- Compose. WeightSum is the un-clamped sum used for the weighted-average
+        //     denominator; TotalPull is saturated for the OPos-to-target lerp. When
+        //     all weights are 0, target = OPos and FinalPos lerps to OPos.
+        const float WeightSum = skelWeight + affWeightSum;
+        const float TotalPull = saturate(WeightSum);
+        float3 target;
+        float3 targetNormal;
+        if (WeightSum < 1e-6)
+        {
+            target       = OPos;
+            targetNormal = float3(0, 0, 1);
+        }
+        else
+        {
+            // Weighted average of operand targets: (skelW·skelT + Σ affW_i·affT_i) / WeightSum.
+            // Reduces exactly to lerp(skelTarget, affTarget, affW/WeightSum) when N == 1.
+            target       = (skelWeight * skelTarget + affTargetAccum) / WeightSum;
+            // Weighted blend of operand normals (NOT renormalized targets'
+            // gradients) so the rendered orientation tracks whichever operand
+            // dominates this frame; ties give a sensible mid-direction.
+            const float3 NormalMix = skelWeight * skelNormal + affNormalAccum;
+            targetNormal = (length(NormalMix) > 1e-4) ? normalize(NormalMix) : float3(0, 0, 1);
+        }
+        const float3 TargetPos = lerp(OPos, target, TotalPull);
+
+        // --- ConformSpeed throttle from current rendered position. Same
+        //     behaviour as before: when ConformSpeed > 0, march toward TargetPos
+        //     at most ConformSpeed * DeltaTime per frame; when <= 0, snap.
+        const float3 Cur = PosIn.xyz;
+        float3 FinalPos = TargetPos;
+        if (ConformSpeed > 0.0)
+        {
+            const float3 dv     = TargetPos - Cur;
+            const float  L      = length(dv);
+            const float  budget = ConformSpeed * DeltaTime;
+            if (L > budget && L > 1e-5) { FinalPos = Cur + dv * (budget / L); }
+        }
+
+        Positions[MyExecIndex]           = float4(FinalPos, Act);
+        Velocities[MyExecIndex]          = float4(0, 0, 0, 0);
+        SurfaceNormalsWrite[MyExecIndex] = float4(targetNormal, 0);
+        return;
+    }
+
+    // ----- Cell sweep -----
+    float3 UnitPos;
+    SimulationToUnit(MyPosition, Grid_SimToUnit, UnitPos);
+    int MyCellX, MyCellY, MyCellZ;
+    UnitToIndex(UnitPos, MyCellX, MyCellY, MyCellZ);
+    int NumX, NumY, NumZ;
+    GetNumCells(NumX, NumY, NumZ);
+    int MaxN;
+    MaxNeighborsPerCell(MaxN);
+
+    // Build the splat's tangent basis at MyPosition once, before the neighbor
+    // loop, so neighbor offsets can be projected into (u,v) in-line. T,B match
+    // the VF's basis convention (cross(UpRef, N) with N.z-aware UpRef flip) so
+    // θ emitted from this shader is in the same frame the material consumes.
+    float3 SurfaceN_AtMy;
+    {
+        const float eps = 0.5;
+        SurfaceN_AtMy.x = SDF_AT(MyPosition + float3(eps, 0, 0)) - SDF_AT(MyPosition - float3(eps, 0, 0));
+        SurfaceN_AtMy.y = SDF_AT(MyPosition + float3(0, eps, 0)) - SDF_AT(MyPosition - float3(0, eps, 0));
+        SurfaceN_AtMy.z = SDF_AT(MyPosition + float3(0, 0, eps)) - SDF_AT(MyPosition - float3(0, 0, eps));
+        SurfaceN_AtMy = normalize(SurfaceN_AtMy);
+    }
+    const float3 UpRef_T = (abs(SurfaceN_AtMy.z) < 0.99) ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 T_axis  = normalize(cross(UpRef_T, SurfaceN_AtMy));
+    const float3 B_axis  = cross(SurfaceN_AtMy, T_axis);
+
+    float3 RepulsionForce = float3(0, 0, 0);
+    int    NeighborCount  = 0;
+    // Weighted 2x2 covariance accumulator: M_uu, M_uv, M_vv, weight sum.
+    // Weight = (R - Dist) linear falloff, matching the repulsion's own falloff.
+    float  AccMuu = 0.0;
+    float  AccMuv = 0.0;
+    float  AccMvv = 0.0;
+    float  AccW   = 0.0;
+
+    [loop] for (int dz = -1; dz <= 1; dz++)
+    [loop] for (int dy = -1; dy <= 1; dy++)
+    [loop] for (int dx = -1; dx <= 1; dx++)
+    {
+        int3 NCell = int3(MyCellX + dx, MyCellY + dy, MyCellZ + dz);
+        if (NCell.x < 0 || NCell.x >= NumX ||
+            NCell.y < 0 || NCell.y >= NumY ||
+            NCell.z < 0 || NCell.z >= NumZ) continue;
+
+        int CountIdx;
+        IndexToLinear(NCell.x, NCell.y, NCell.z, CountIdx);
+        int CellCount;
+        GetParticleNeighborCount(CountIdx, CellCount);
+        int Iters = min(CellCount, MaxN);
+
+        [loop] for (int n = 0; n < Iters; n++)
+        {
+            int LinearIdx;
+            NeighborGridIndexToLinear(NCell.x, NCell.y, NCell.z, n, LinearIdx);
+            int NeighborIdx;
+            GetParticleNeighbor(LinearIdx, NeighborIdx);
+            if (NeighborIdx < 0 || NeighborIdx == (int)MyExecIndex) continue;
+            if (NeighborIdx >= (int)NumSplats) continue;
+
+            const float3 NeighborPos = Positions[NeighborIdx].xyz;
+
+            float3 D = MyPosition - NeighborPos;
+            float  Dist = length(D);
+            if (Dist < 1e-4)
+            {
+                // Singular-overlap escape: deterministic micro-kick in a pseudo-random
+                // direction. Only needs to push pair apart by ≥1e-4 so next frame's
+                // normal-repulsion branch takes over. Pre-fix magnitude of
+                // MyRepulsionRadius was ~2000× over-spec and fed the plasma regime
+                // when N splats piled coincident (RMS contribution scaled as R·sqrt(N)).
+                uint H = (uint)NeighborIdx ^ MyExecIndex;
+                H ^= H >> 13; H *= 0x5bd1e995u; H ^= H >> 15;
+                float3 Random = normalize(float3(
+                    (H & 0xFF) / 255.0 - 0.5,
+                    ((H >> 8) & 0xFF) / 255.0 - 0.5,
+                    ((H >> 16) & 0xFF) / 255.0 - 0.5));
+                RepulsionForce += Random * (SplatSim.RepulsionRadiusMin * 0.01);
+            }
+            else if (Dist < MyRepulsionRadius)
+            {
+                // Engagement-weighted contribution: scale by min(self, neighbor)
+                // so pristine PLY splats (Engagement=0) neither push nor are pushed.
+                // Symmetric, zero-at-boundary, branchless. Cheap-but-correct min
+                // beats the smoother product here because either side hitting 0
+                // collapses the pair to no contribution at all.
+                const float EngagementNeighbor = (bFalloffGatedRepulsion != 0u) ? saturate(EngagementRead[NeighborIdx]) : 1.0;
+                const float PairWeight = min(EngagementSelf, EngagementNeighbor);
+
+                const float Falloff = (MyRepulsionRadius - Dist) * PairWeight;
+                RepulsionForce += (D / Dist) * Falloff;
+
+                // Accumulate weighted outer product of the tangent-projected offset.
+                // Singular Dist<1e-4 pairs skipped (the deterministic random kick
+                // would inject high-frequency noise into Σ; degenerate anyway).
+                const float u = dot(D, T_axis);
+                const float v = dot(D, B_axis);
+                AccMuu += Falloff * u * u;
+                AccMuv += Falloff * u * v;
+                AccMvv += Falloff * v * v;
+                AccW   += Falloff;
+            }
+            NeighborCount++;
+        }
+    }
+
+    // ----- Homeostasis: adapt R toward TargetNeighborCount -----
+    // EMA-smooth observed count, then steer R via 2D R^2-density scaling.
+    float NSmoothed = lerp(MyNeighborCount, (float)NeighborCount, SplatSim.NSmoothRate);
+
+    // Soft homeostasis: clamp the denominator instead of jumping to Max when
+    // NSmoothed approaches zero. Avoids the limit-cycle oscillation where
+    // isolated particles flip between R=Max and R≈0 each frame — the visible
+    // symptom was occasional giant agitated splats.
+    const float NClamp = max(NSmoothed, 1.0);
+    float TargetR = MyRepulsionRadius * sqrt(SplatSim.TargetNeighborCount / NClamp);
+    float NewR = lerp(MyRepulsionRadius, TargetR, SplatSim.RAdaptRate);
+    NewR = clamp(NewR, SplatSim.RepulsionRadiusMin, SplatSim.RepulsionRadiusMax);
+
+    // Strength inversely scales with R so per-particle force stays roughly
+    // constant at equilibrium. Use this frame's R, not NewR.
+    float EffectiveStrength = SplatSim.RepulsionStrength * (SplatSim.RepulsionRadiusBase / max(MyRepulsionRadius, 1e-3));
+
+    // ----- Tangent projection + Verlet integration + Newton re-projection -----
+    // SurfaceN at MyPosition already computed pre-loop; reuse for tangent projection.
+    float3 RepulsionTangent = RepulsionForce - dot(RepulsionForce, SurfaceN_AtMy) * SurfaceN_AtMy;
+
+    float3 NewVel = MyVelocity * SplatSim.Damping + RepulsionTangent * EffectiveStrength * DeltaTime;
+    float3 NewPos = MyPosition + NewVel * DeltaTime;
+
+    // Conform pacing (SplatGrowth/FadeConform): snapshot the position entering
+    // Newton so we can bound how far the projection moves the splat this frame.
+    const float3 PreNewtonPos = NewPos;
+
+    [loop] for (int it = 0; it < 3; it++)
+    {
+        float  d = SDF_AT(NewPos);
+        // Cheap win: adaptive Newton iteration count — early-exit when the
+        // particle is already on the surface. Saves up to 14 SDF evals per
+        // converged particle (2 iterations × 7 SDF calls each).
+        if (abs(d) < 0.1)
+        {
+            break;
+        }
+        float3 grad;
+        {
+            const float eps = 0.5;
+            grad.x = SDF_AT(NewPos + float3(eps, 0, 0)) - SDF_AT(NewPos - float3(eps, 0, 0));
+            grad.y = SDF_AT(NewPos + float3(0, eps, 0)) - SDF_AT(NewPos - float3(0, eps, 0));
+            grad.z = SDF_AT(NewPos + float3(0, 0, eps)) - SDF_AT(NewPos - float3(0, 0, eps));
+            grad /= (2.0 * eps);
+        }
+        // Step clamp (escape-kick recovery):
+        //   1) Denominator floor raised from 1e-6 → 1e-3. The old 1e-6 didn't
+        //      prevent divide-by-tiny — it AMPLIFIED the step by ~1e6 in the
+        //      gradient direction near smoothmin saddle points where |grad|
+        //      collapses by local symmetry between two close capsules.
+        //   2) Step magnitude also capped to RepulsionRadiusMax. Even with the
+        //      stricter floor, a small grad combined with moderate d can still
+        //      produce a large step; bounding the per-iteration displacement
+        //      prevents the eject-far failure mode that produced the visible
+        //      flickering blobs (confirmed via the CustomData[7] residual viz).
+        const float GradSq    = max(dot(grad, grad), 1e-3);
+        float3      Step      = -(d / GradSq) * grad;
+        const float StepLen   = length(Step);
+        // MaxStep was originally RepulsionRadiusMax (=25 default), giving 3-iter
+        // recovery of 75 units. Now bounded by max(RepulsionRadiusMax, BumpRadius)
+        // so the escape kick at line ~245 (sized to BumpRadius * 2 by user tuning)
+        // can be recovered by Newton in 1-2 frames instead of perpetually
+        // re-triggering and drifting the particle off into space. Tying the
+        // clamp to BumpRadius rather than RepulsionRadiusMax is also more
+        // principled — Newton-recovery is about SDF feature scale, not particle
+        // inter-distance scale.
+        const float MaxStep   = max(SplatSim.RepulsionRadiusMax, SplatSim.BumpRadius);
+        if (StepLen > MaxStep)
+        {
+            Step *= MaxStep / StepLen;
+        }
+        NewPos += Step;
+    }
+
+    // ----- SplatGrowth/FadeConform — time-pace the conform march -----
+    // Clamp the net Newton displacement this frame to ConformSpeed*DeltaTime so
+    // far splats march toward the surface at a constant, watchable speed. Splats
+    // already near the surface need a correction smaller than the budget, so they
+    // still project exactly — steady-state surface adherence is unaffected. Volume
+    // and union paths only (SDFSource 2/3): the bare skeleton path relies on the
+    // escape-kick recovery just below, which a displacement clamp would fight.
+    // ConformSpeed<=0 = original instant-snap behavior.
+    // bConformThrottled records whether the clamp actually capped the step: a
+    // throttled splat is progressing toward the surface at the budget rate, not
+    // stuck — the escape kick below must NOT fire for it (see that block).
+    bool bConformThrottled = false;
+    if ((SDFSource == 2u || SDFSource == 3u) && ConformSpeed > 0.0)
+    {
+        const float3 NewtonDisp = NewPos - PreNewtonPos;
+        const float  NewtonLen  = length(NewtonDisp);
+        const float  Budget     = ConformSpeed * DeltaTime;
+        if (NewtonLen > Budget && NewtonLen > 1e-5)
+        {
+            NewPos = PreNewtonPos + NewtonDisp * (Budget / NewtonLen);
+            bConformThrottled = true;
+        }
+    }
+
+    // Residual re-throw: if Newton didn't converge to the surface
+    // after 3 iterations (still inside a smoothmin saddle pocket, gradient too
+    // weak to descend), escape with a deterministic pseudo-random kick sized
+    // to BumpRadius. The particle leaves the saddle into a region where the
+    // gradient is well-defined; next frame's Newton can converge normally. The
+    // hash is keyed on MyExecIndex alone so an unlucky particle gets the same
+    // escape direction each frame — that's intentional: if it lands back in
+    // a saddle from the same kick, neighboring-particle drift will perturb
+    // the geometry over a few frames and the next attempt finds a clear path.
+    {
+        const float ResidualEps = max(SplatSim.BumpRadius * 0.1, 1.0);
+        const float dFinal = SDF_AT(NewPos);
+        // The random escape kick exists for the skeleton smooth-min SDF, where two
+        // close capsules create saddle pockets with a near-zero gradient that traps
+        // Newton. A baked SDF volume (SDFSource==2) has a clean, monotonic gradient
+        // — a non-converged splat there is simply still far from the surface and
+        // should keep Newton-marching onto it over the next few frames, not be
+        // kicked into a random gap (which only re-strands it). Skip the re-throw
+        // for the volume path.
+        //
+        // The union path (SDFSource==3) has the SAME hazard whenever ConformSpeed
+        // throttling is active: the clamp deliberately leaves a far splat short of
+        // the surface, so dFinal stays large by design — that's progress, not a
+        // saddle. Without this guard every throttled union splat was getting kicked
+        // 2*BumpRadius in a random direction each frame (the "shoot out in random
+        // directions" failure). Only genuinely stalled splats (Newton step too weak
+        // to reach the budget — a real smin saddle) are left un-throttled and still
+        // get the kick they need.
+        if (abs(dFinal) > ResidualEps && SDFSource != 2u && !bConformThrottled)
+        {
+            uint H = MyExecIndex ^ 0xdeadbeefu;
+            H ^= H >> 13; H *= 0x5bd1e995u; H ^= H >> 15;
+            float3 Escape = normalize(float3(
+                (H & 0xFFu) / 255.0 - 0.5,
+                ((H >> 8) & 0xFFu) / 255.0 - 0.5,
+                ((H >> 16) & 0xFFu) / 255.0 - 0.5));
+            NewPos += Escape * (SplatSim.BumpRadius * 2.0);
+        }
+    }
+
+    // Out-of-bounds reset:
+    // Particles that landed outside the spatial-hash grid box — escape-kicked
+    // into space, or shot off by overshooting velocity — would otherwise alias
+    // to a boundary cell in the binning pass and never return (Newton from
+    // 1000s of units away exceeds the per-frame recovery range). Cheapest robust
+    // recovery: revert to MyPosition (start-of-frame). The pre-frame position
+    // was inside the grid by induction (otherwise we'd have caught it last
+    // frame), so the particle stays in valid territory while repulsion +
+    // Newton finish settling it onto the SDF surface. Zero additional SDF
+    // calls, just a matrix mul + six comparisons + one conditional.
+    {
+        float3 NewUnitPos;
+        SimulationToUnit(NewPos, Grid_SimToUnit, NewUnitPos);
+        if (any(NewUnitPos < 0.0) || any(NewUnitPos > 1.0))
+        {
+            NewPos = MyPosition;
+            NewVel = float3(0, 0, 0);
+        }
+    }
+
+    // Cheap win (toggled by bReuseSurfaceN): if enabled, reuse the pre-loop
+    // SurfaceN_AtMy for the velocity tangent projection instead of recomputing
+    // at NewPos. Saves 6 SDF evals/particle/frame. NewPos differs from MyPosition
+    // by at most a few units in steady state (Newton convergence), so the normal
+    // direction is well-approximated. Disable if you see velocity bias artifacts.
+    float3 NewSurfaceN;
+    if (SplatSim.bReuseSurfaceN != 0u)
+    {
+        NewSurfaceN = SurfaceN_AtMy;
+    }
+    else
+    {
+        const float eps = 0.5;
+        NewSurfaceN.x = SDF_AT(NewPos + float3(eps, 0, 0)) - SDF_AT(NewPos - float3(eps, 0, 0));
+        NewSurfaceN.y = SDF_AT(NewPos + float3(0, eps, 0)) - SDF_AT(NewPos - float3(0, eps, 0));
+        NewSurfaceN.z = SDF_AT(NewPos + float3(0, 0, eps)) - SDF_AT(NewPos - float3(0, 0, eps));
+        NewSurfaceN = normalize(NewSurfaceN);
+    }
+    NewVel = NewVel - dot(NewVel, NewSurfaceN) * NewSurfaceN;
+
+    // Falloff-gated total displacement. Fully-engaged splats (EngagementSelf=1)
+    // take the full repulsion + Newton march; the smin-band falloff scales the
+    // result down toward an anchor as engagement falls.
+    //
+    // Anchor choice: for static-asset PLY splats on the union path we anchor on
+    // OPos (the frozen captured position), matching FadeConform: Gated Projection's
+    // home semantics — a pristine splat (EngagementSelf=0) sits at OPos, not at
+    // its previous frame's drifting position. This is what fixes the "after the
+    // affector passes, displaced splats never return" bug in falloff-gated mode:
+    // Engagement decays from 1 back to 0 as the affector retreats, and the lerp
+    // smoothly pulls the splat back to OPos along with it.
+    //
+    // Other modes (sim mode, branch reserves, non-union paths) anchor on
+    // MyPosition: there is no meaningful frozen home, so a pristine splat just
+    // holds its current spot, identical to the prior behaviour.
+    //
+    // ConformSpeed throttle on the engagement-lerped position: same formula
+    // FadeConform: Gated Projection uses, applied to the intended NewPos relative
+    // to MyPosition. Without this the engagement lerp jumps from "near sim
+    // position" to Anchor in a single frame whenever Engagement transitions
+    // fast through the smin band — invisible snap. With it, ConformSpeed is a
+    // unified per-frame motion cap in both FalloffGatedRepulsion modes.
+    if (bFalloffGatedRepulsion != 0u)
+    {
+        float3 Anchor = MyPosition;
+        if (bStaticAssetMode != 0u && SDFSource == 3u && SDFVolumeDims.x > 0u
+            && MyExecIndex < BranchSplatStart)
+        {
+            Anchor = OriginalPositions[MyExecIndex].xyz;
+        }
+        const float3 IntendedPos = lerp(Anchor, NewPos, EngagementSelf);
+        if (ConformSpeed > 0.0)
+        {
+            const float3 dv     = IntendedPos - MyPosition;
+            const float  L      = length(dv);
+            const float  budget = ConformSpeed * DeltaTime;
+            if (L > budget && L > 1e-5)
+            {
+                NewPos = MyPosition + dv * (budget / L);
+            }
+            else
+            {
+                NewPos = IntendedPos;
+            }
+        }
+        else
+        {
+            NewPos = IntendedPos;
+        }
+    }
+
+    // ----- Outputs -----
+    const float A = ActivatorRead[MyExecIndex];
+    Positions[MyExecIndex]               = float4(NewPos, A);  // .w packs Activator for VF size viz
+    Velocities[MyExecIndex]              = float4(NewVel, 0);
+    RepulsionRadiusWrite[MyExecIndex]    = NewR;
+    NeighborCountWrite[MyExecIndex]      = NSmoothed;  // ping-pong slot for next-frame EMA
+    NeighborCountRenderWrite[MyExecIndex]= NSmoothed;  // ColorFromNeighborCount input
+    SurfaceNormalsWrite[MyExecIndex]     = float4(NewSurfaceN, 0);  // OrientFacesOut input
+
+    // ----- Covariance: normalize observed moments, EMA-blend, eigendecompose -----
+    // Σ_observed: weighted average of (D ⊗ D) projected to tangent plane.
+    // Σ_smoothed: lerp against previous frame's symmetric matrix. Linear average
+    // is correct for covariance — no θ wraparound. Degenerate (AccW≈0) fallback
+    // to previous-frame Σ so isolated particles don't snap to identity each frame.
+    float3 MomentsObs;
+    if (AccW > 1e-6)
+    {
+        const float invW = 1.0 / AccW;
+        MomentsObs = float3(AccMuu * invW, AccMuv * invW, AccMvv * invW);
+    }
+    else
+    {
+        MomentsObs = MomentsRead[MyExecIndex].xyz;  // preserve prev frame
+    }
+    const float3 MomentsPrev = MomentsRead[MyExecIndex].xyz;
+    const float3 MomentsNew  = lerp(MomentsPrev, MomentsObs, SplatSim.SigmaSmoothRate);
+    MomentsWrite[MyExecIndex] = float4(MomentsNew, 0.0);
+
+    // Closed-form 2x2 symmetric eigendecomposition.
+    //   Tr  = M_uu + M_vv
+    //   Det = M_uu·M_vv - M_uv²
+    //   Disc = ¼Tr² - Det  (≥0 for symmetric)
+    //   λ_{1,2} = ½Tr ± √Disc
+    // θ_L1 = angle of L1's eigenvector relative to T_axis = ½·atan2(2·M_uv, M_uu - M_vv)
+    const float Mu = MomentsNew.x;  // M_uu
+    const float Mv = MomentsNew.y;  // M_uv
+    const float Mw = MomentsNew.z;  // M_vv
+    const float Tr   = Mu + Mw;
+    const float Det  = Mu * Mw - Mv * Mv;
+    const float Disc = max(0.25 * Tr * Tr - Det, 0.0);
+    const float SqD  = sqrt(Disc);
+    const float L1   = 0.5 * Tr + SqD;
+    const float L2   = max(0.5 * Tr - SqD, 0.0);
+
+    float SigmaMajor = NewR;
+    float SigmaMinor = NewR;
+    float Theta      = 0.0;
+    if (L1 > 1e-12)
+    {
+        // Anisotropy ratio in [0,1]: 1 = isotropic, 0 = needle.
+        // AnisotropyFloor prevents pathological needle splats at grain boundaries.
+        float Aniso  = sqrt(max(L2 / L1, 0.0));
+        Aniso        = max(Aniso, SplatSim.AnisotropyFloor);
+        SigmaMinor   = NewR * Aniso;
+        // Density-match (canonical): σ_major aligns with L1's eigenvector — splat
+        // hugs the local neighbor cloud. Voronoi-fill flips by π/2 so σ_major
+        // aligns with the *sparse* direction; visible only at anisotropic regions.
+        const float ThetaL1 = 0.5 * atan2(2.0 * Mv, Mu - Mw);
+        Theta = (SplatSim.bVoronoiFillMode != 0u) ? (ThetaL1 + 1.5707963267949) : ThetaL1;
+    }
+
+    // 8-float per-particle CustomData. Layout locked in proxy header:
+    //   [0] NeighborCount  [4] σx (= σ_major)
+    //   [1] Activator      [5] σy (= σ_minor)
+    //   [2] R              [6] θ  (radians, within (T,B) plane)
+    //   [3] Age (=0)       [7] |SDF(NewPos)| — Newton-residual diagnostic.
+    //                          Particles that converged to the surface have
+    //                          this ≈ 0; particles trapped in a smoothmin
+    //                          saddle (gradient-collapse failure mode in the
+    //                          Newton re-projection loop above) have it > 0.
+    //                          Bind to material switch + colorize to surface
+    //                          interior-trap artifacts visually.
+    const uint Base = MyExecIndex * SPLAT_CUSTOM_DATA_STRIDE;
+    // In static-asset (promoted PLY) mode, slots [0..6] carry the PLY render data
+    // (f_dc R/G/B in [0..2], opacity in [3], σx/σy in [4..5]; θ in [6] is written
+    // by the projection pass). The sim's state-viz below would overwrite them —
+    // zeroing opacity in [3] → fully transparent → invisible. Only write these
+    // slots when this proxy is actually running as a sim (not a promoted static).
+    if (bStaticAssetMode == 0u)
+    {
+        CustomDataWrite[Base + 0] = NSmoothed;
+        CustomDataWrite[Base + 1] = A;
+        CustomDataWrite[Base + 2] = NewR;
+        CustomDataWrite[Base + 3] = 0.0;
+        CustomDataWrite[Base + 4] = SigmaMajor;
+        CustomDataWrite[Base + 5] = SigmaMinor;
+        CustomDataWrite[Base + 6] = Theta;
+    }
+    // Cheap win: gate the Newton residual diagnostic write. Saves 1×NumEdges
+    // SDF evals/particle/frame when the material debug switch isn't in use.
+    CustomDataWrite[Base + 7] = (SplatSim.bWriteNewtonResidual != 0u) ? abs(SDF_AT(NewPos)) : 0.0;
+
+    // Chemotactic density accumulator. Each particle increments
+    // the slot of its nearest skeleton node. CPU reads back next frame and
+    // uses the result to bias growth tip extensions toward sparse regions
+    // (low-density-node neighbors), producing Lomas-style cellular folds
+    // instead of random tree-shaped growth. Linear-scan nearest-node is
+    // O(NumNodes) per particle — at 256 nodes and 300k splats = 77M ops/frame,
+    // cheap enough relative to the SDF passes.
+    if (NumNodes > 0u)
+    {
+        float BestDistSq = 1e20;
+        uint  BestIdx    = 0u;
+        [loop] for (uint k = 0u; k < NumNodes; ++k)
+        {
+            const float3 NodePos = SkeletonNodePositions[k].xyz;
+            const float3 Diff    = NodePos - NewPos;
+            const float  D2      = dot(Diff, Diff);
+            if (D2 < BestDistSq)
+            {
+                BestDistSq = D2;
+                BestIdx    = k;
+            }
+        }
+        uint Prev;
+        InterlockedAdd(NodeDensityWrite[BestIdx], 1u, Prev);
+    }
+
+    // Engagement-mode branch-splat post-hook. The cell-sweep + Newton above wrote
+    // Positions.w = A (activator, =1 for static mode) which would render every
+    // branch splat — including buried-inside-the-berry ones — fully visible. Re-
+    // compute the Vol-gated opacity at the final NewPos (after Newton has settled
+    // the splat onto the smin surface) and override both .w (cull gate) and
+    // CustomData[3] (rendered alpha). Also resolve the appearance-pass DC color
+    // here so mode 3's Vol-driven lerp sees the final, settled Vol. Branch shape: static:
+    // shape lives in Scales/Rotations (written at activation), not CustomData.
+    if (bFalloffGatedRepulsion != 0u && bStaticAssetMode != 0u && SDFSource == 3u
+        && SDFVolumeDims.x > 0u
+        && MyExecIndex >= BranchSplatStart && MyExecIndex < ActiveSplatCount)
+    {
+        const float BandHalfWidth = max(SplatSim.ProjectionBandWidth, 1e-4);
+        const float VolAtFinal    = SDFVolume_Sample(NewPos);
+        const float Opa = SplatFalloffPow(saturate(smoothstep(-BandHalfWidth, BandHalfWidth, VolAtFinal)),
+                                          max(ProjFalloffExp, 0.0));
+        Positions[MyExecIndex] = float4(NewPos, Opa);  // override .w from A to Opa
+        const uint BBase = MyExecIndex * SPLAT_CUSTOM_DATA_STRIDE;
+        const float3 DC = ResolveBranchSplatDC(MyExecIndex, VolAtFinal);
+        CustomDataWrite[BBase + 0] = DC.r;
+        CustomDataWrite[BBase + 1] = DC.g;
+        CustomDataWrite[BBase + 2] = DC.b;
+        CustomDataWrite[BBase + 3] = Opa;
+    }
+}

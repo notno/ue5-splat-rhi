@@ -1,0 +1,62 @@
+// Step (c) of Option 3 plumbing — tile-occupancy heatmap visualization.
+//
+// One thread per output pixel. Determines the pixel's tile, reads that tile's
+// splat count from TileSplatCounts, maps count to a cold-to-warm heatmap, and
+// writes the result to SplatRT in gamma space (premultiplied alpha). Adds a
+// thin border at tile boundaries for grid legibility.
+//
+// Replaces the test-pattern raster when r.SplatRHI.SpikeMode = 1.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> TileSplatCounts;
+
+RWTexture2D<float4> OutSplatRT;
+
+int2  SplatRTResolution;
+int   TileSize;
+int2  TileGridSize;
+float CountColorScale;  // count >= CountColorScale saturates to red
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const int2 Px = (int2)DTid.xy;
+    if (Px.x >= SplatRTResolution.x || Px.y >= SplatRTResolution.y) return;
+
+    const int2 TileXY = Px / TileSize;
+
+    float4 OutColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (TileXY.x < TileGridSize.x && TileXY.y < TileGridSize.y)
+    {
+        const uint TileIdx = uint(TileXY.y * TileGridSize.x + TileXY.x);
+        const uint Count   = TileSplatCounts[TileIdx];
+
+        if (Count > 0)
+        {
+            const float T = saturate(float(Count) / max(CountColorScale, 1.0f));
+
+            // Cold-to-warm: blue -> cyan -> green -> yellow -> red
+            float3 Color;
+            if      (T < 0.25f) Color = lerp(float3(0,0,1), float3(0,1,1), T * 4.0f);
+            else if (T < 0.50f) Color = lerp(float3(0,1,1), float3(0,1,0), (T - 0.25f) * 4.0f);
+            else if (T < 0.75f) Color = lerp(float3(0,1,0), float3(1,1,0), (T - 0.50f) * 4.0f);
+            else                Color = lerp(float3(1,1,0), float3(1,0,0), (T - 0.75f) * 4.0f);
+
+            // ~50% opacity so the scene shows through (premultiplied).
+            const float A = 0.5f;
+            OutColor = float4(Color * A, A);
+        }
+    }
+
+    // Tile-border tint for grid legibility — overrides interior color.
+    const int2 PxInTile = Px - TileXY * TileSize;
+    if (PxInTile.x == 0 || PxInTile.y == 0)
+    {
+        const float A = 0.5f;
+        OutColor = float4(0.3f * A, 0.3f * A, 0.3f * A, A);
+    }
+
+    OutSplatRT[Px] = OutColor;
+}

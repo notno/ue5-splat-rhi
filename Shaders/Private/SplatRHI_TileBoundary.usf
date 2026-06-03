@@ -1,0 +1,57 @@
+// Option 3 (global radix sort) Pass 3a: extract per-tile slice from sorted stream.
+//
+// One thread per TILE (not per pair) — binary-search the sorted pair stream
+// for this tile's [Start, End) range. Lower-bound finds the first slot whose
+// CompositeKey decodes to TileIdx ≥ this tile; upper-bound finds the first
+// slot whose CompositeKey decodes to TileIdx > this tile. Empty tiles get
+// Start == End → Count = 0 → raster does nothing.
+//
+// Sentinel-padded slots have CompositeKey == 0xFFFFFFFF → TileIdx ≥ NumTiles,
+// so upper_bound for a valid tile naturally excludes them.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<uint> SortedKeys;
+
+RWStructuredBuffer<uint> TileSplatCounts;
+RWStructuredBuffer<uint> TileSplatOffsets;
+
+uint NumTiles;
+uint MaxPairCount;
+uint DepthBits;       // (32 - TileShift); high TileIdx field width = TileShift
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint TileIdx = DTid.x;
+    if (TileIdx >= NumTiles) return;
+
+    // lower_bound: first Slot with (SortedKeys[Slot] >> DepthBits) >= TileIdx
+    uint Lo = 0u;
+    uint Hi = MaxPairCount;
+    [loop]
+    while (Lo < Hi)
+    {
+        const uint Mid     = (Lo + Hi) >> 1u;
+        const uint MidTile = SortedKeys[Mid] >> DepthBits;
+        if (MidTile < TileIdx) { Lo = Mid + 1u; }
+        else                   { Hi = Mid; }
+    }
+    const uint Start = Lo;
+
+    // upper_bound: first Slot with (SortedKeys[Slot] >> DepthBits) > TileIdx
+    Lo = Start;
+    Hi = MaxPairCount;
+    [loop]
+    while (Lo < Hi)
+    {
+        const uint Mid     = (Lo + Hi) >> 1u;
+        const uint MidTile = SortedKeys[Mid] >> DepthBits;
+        if (MidTile <= TileIdx) { Lo = Mid + 1u; }
+        else                    { Hi = Mid; }
+    }
+    const uint End = Lo;
+
+    TileSplatOffsets[TileIdx] = Start;
+    TileSplatCounts[TileIdx]  = End - Start;
+}

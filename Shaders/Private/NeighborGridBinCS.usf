@@ -1,0 +1,80 @@
+// NeighborGrid3D pass 2 of 2: bin every particle into its cell.
+// Each thread = one particle. Compute cell via SimToUnit, atomic-increment
+// the cell counter, write own index into the next free slot. If the cell is
+// over capacity (slot >= MaxN), drop silently — fixed-capacity neighbor lookup.
+
+#include "/Engine/Public/Platform.ush"
+// SplatSim uniform buffer (FSplatSimParams) — explicit generated include required
+// for hand-authored global shaders; not auto-injected. Used for SplatSim.bEnableFade.
+#include "/Engine/Generated/UniformBuffers/SplatSim.ush"
+
+Buffer<float4>          Positions;
+RWStructuredBuffer<int> CellCounts;
+RWStructuredBuffer<int> CellSlots;
+RWBuffer<uint>          DropCounter;   // single-element atomic, incremented per drop. Cleared by CPU via RHICmdList.ClearUAVUint before each bin pass.
+uint3                   Grid_NumCells;
+uint                    Grid_MaxN;
+float4x4                Grid_SimToUnit;
+uint                    NumSplats;
+// SplatGrowth/FadeConform Step (c) — fade gate. Always-bound (zero for every splat
+// in sim mode). bEnableFade is the master toggle (SplatSim uniform buffer, shared with RepulsionCS).
+Buffer<uint>            FadeFlags;
+
+#include "/SplatRHI/Private/SplatNeighborGrid.ush"
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= NumSplats) return;
+
+    // SplatGrowth/FadeConform Step (c) — Gate. Fading (big/bright) splats are
+    // dissolving in place; keep them out of the neighbor grid so they neither
+    // occupy cells nor repel the conforming survivors as they collapse.
+    if (SplatSim.bEnableFade != 0u && FadeFlags[i] != 0u) return;
+
+    const float3 WorldPos = Positions[i].xyz;
+    float3 UnitPos;
+    SimulationToUnit(WorldPos, Grid_SimToUnit, UnitPos);
+
+    // Reserve-pool guard: out-of-bounds particles are dormant
+    // reserves parked far outside WorldExtent. Skip binning entirely — they
+    // shouldn't participate as cell occupants or as drop counts. Active
+    // particles stay within [0,1]^3 under normal conditions; if they wander
+    // out, the OOB reset in RepulsionCS reverts them to MyPosition next frame
+    // so they re-bin on the following pass.
+    if (any(UnitPos < 0.0) || any(UnitPos > 1.0))
+    {
+        return;
+    }
+
+    int CellX, CellY, CellZ;
+    UnitToIndex(UnitPos, CellX, CellY, CellZ);
+
+    // Clamp cell indices to [0, NumCells-1] as belt-and-suspenders for
+    // numerical fuzz at the boundary. Out-of-bounds particles bailed above.
+    CellX = clamp(CellX, 0, (int)Grid_NumCells.x - 1);
+    CellY = clamp(CellY, 0, (int)Grid_NumCells.y - 1);
+    CellZ = clamp(CellZ, 0, (int)Grid_NumCells.z - 1);
+
+    int CellLinear;
+    IndexToLinear(CellX, CellY, CellZ, CellLinear);
+
+    int Slot;
+    InterlockedAdd(CellCounts[CellLinear], 1, Slot);
+    if ((uint)Slot < Grid_MaxN)
+    {
+        int SlotLinear;
+        NeighborGridIndexToLinear(CellX, CellY, CellZ, Slot, SlotLinear);
+        CellSlots[SlotLinear] = (int)i;
+    }
+    else
+    {
+        // Diagnostic: increment global drop counter. Contention is bounded by
+        // the number of dropping particles per frame — typically zero or small,
+        // so the atomic isn't on the hot path. CPU readback every few frames
+        // (see view-extension wiring) feeds a log warning when non-zero.
+        uint OldVal;
+        InterlockedAdd(DropCounter[0], 1u, OldVal);
+    }
+}

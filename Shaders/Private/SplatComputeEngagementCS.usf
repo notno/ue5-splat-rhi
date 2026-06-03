@@ -1,0 +1,147 @@
+// SplatComputeEngagementCS — pre-pass that writes a per-splat Engagement weight
+// in [0,1] for RepulsionCS to consume. Engagement gates Lomas participation:
+//   0 → pristine PLY: ignores the smin surface and ignores other splats
+//   1 → fully on the skeleton/smin surface: full Lomas homeostasis
+// Continuous through the smin band via the SAME formula FadeConform: Gated Projection uses for its
+// resting fraction (SplatGrowth/FadeConform), so the engagement is a pure
+// function of skeleton state — no feedback, deterministic.
+//
+// PLY splats (Idx < BranchSplatStart): evaluate at the frozen original PLY
+// anchor OriginalPositions[Idx] (FadeConform: Gated Projection convention) — engagement rises as the
+// growing skeleton reaches that anchor.
+//
+// Branch splats (Idx in [BranchSplatStart, ActiveSplatCount)): evaluate at the
+// splat's current tube position. On the tube Skel ≈ 0, so SmoothMinGap = Skel −
+// Vol reduces to −Vol; Engagement rises as the tube pushes outside the berry
+// (Vol > 0). This is the "after it pushes out of the berry" gate, falling out
+// of the same band formula at zero extra cost.
+//
+// Off-union-path (sim mode, SDFSource != 3, no baked volume): write 1.0 so
+// RepulsionCS's engagement-weighted code behaves as today's full-strength
+// Lomas. Dormant branch reserve slots (Idx >= ActiveSplatCount): write 0.0,
+// never participate.
+
+#include "/Engine/Public/Platform.ush"
+// SplatSim uniform buffer (FSplatSimParams) — explicit generated include
+// required for hand-authored global shaders; reads BumpRadius + JointsSmoothness
+// (skip-distance estimate) + ProjectionBandWidth (band half-width).
+#include "/Engine/Generated/UniformBuffers/SplatSim.ush"
+
+RWBuffer<float>     EngagementWrite;
+
+// Splat state — read-only here; only the engagement buffer is written.
+Buffer<float4>      Positions;
+Buffer<float4>      OriginalPositions;  // FadeConform: Gated Projection frozen PLY anchor (zero in sim mode)
+uint                NumSplats;
+uint                BranchSplatStart;   // first reserve slot = PLY count in static mode
+uint                ActiveSplatCount;   // high-water reserve cursor
+uint                bStaticAssetMode;
+
+// Skeleton + SDF buffers — same layout RepulsionCS binds. The included
+// SplatSDF.ush helpers (Skeleton_SDF / SDFVolume_Sample / SplatBVH_AABBDistance)
+// pick these up via the matching extern names.
+Buffer<float4>      SkeletonEdgesA;
+Buffer<float4>      SkeletonEdgesB;
+Buffer<float4>      BVHNodes;
+uint                NumBVHNodes;
+uint                NumEdges;
+uint                SDFSource;
+Buffer<float4>      ConvexHullData;
+uint                ConvexHullK;
+Buffer<float>       SDFVolume;
+uint3               SDFVolumeDims;
+float3              SDFVolumeMin;
+float3              SDFVolumeInvCell;
+// Phase 4.4.4 node positions — declared so SplatSDF.ush's helpers compile,
+// not used by this pass (no per-node density accumulation here).
+Buffer<float4>      SkeletonNodePositions;
+uint                NumNodes;
+
+// Band shape. BandHalfWidth = SplatSim.ProjectionBandWidth (absolute, world cm);
+// the falloff exponent shapes the curve over [+kR, -kR].
+float               ProjFalloffExp;
+
+#include "/SplatRHI/Private/SplatSDF.ush"
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint Idx = DTid.x;
+    if (Idx >= NumSplats) return;
+
+    // Off-path default: full participation (sim mode and non-union static modes
+    // behave as today). RepulsionCS reads this when FalloffGatedRepulsion is on;
+    // when off, its existing early returns still apply and this is unread.
+    const bool bOnUnionPath = (bStaticAssetMode != 0u) && (SDFSource == 3u) && (SDFVolumeDims.x > 0u);
+    if (!bOnUnionPath)
+    {
+        EngagementWrite[Idx] = 1.0;
+        return;
+    }
+
+    // Dormant branch reserve slot — never participates.
+    const bool bIsBranchSlot = (Idx >= BranchSplatStart);
+    if (bIsBranchSlot && Idx >= ActiveSplatCount)
+    {
+        EngagementWrite[Idx] = 0.0;
+        return;
+    }
+
+    // PLY anchor for non-branch splats; current tube pos for branch splats.
+    const float3 EvalPos = bIsBranchSlot ? Positions[Idx].xyz : OriginalPositions[Idx].xyz;
+
+    const float Vol           = SDFVolume_Sample(EvalPos);
+    const float BandHalfWidth = max(SplatSim.ProjectionBandWidth, 1e-4);
+    const float Falloff       = max(ProjFalloffExp, 0.0);
+
+    // Per-operand engagement decomposition. Mirrors the FadeConform: Gated Projection
+    // refactor in RepulsionCS — each operand contributes its own weight via its
+    // own discriminator (Operand(EvalPos) - Vol(EvalPos)) ramped through the
+    // smoothstep band. Total engagement = saturate(sum). This isolates each
+    // operand's "I've retreated" semantics: an affector dropping off doesn't
+    // depend on the skeleton's state to release engagement, and vice versa.
+
+    // --- Skeleton operand. Fast-reject zero contribution from BVH-root bound:
+    //     when the nearest possible skeleton point still keeps Skel - Vol >= +kR,
+    //     this operand contributes 0 — no march needed. Safe because the bound
+    //     only references Skel, never Aff (separated by design now).
+    float skelWeight = 0.0;
+    {
+        bool bSkelFastZero = false;
+        if (NumBVHNodes > 0u)
+        {
+            const float SkeletonLowerBound = SplatBVH_AABBDistance(EvalPos, BVHNodes[0].xyz, BVHNodes[1].xyz)
+                                             - SplatSim.BumpRadius - SplatSim.JointsSmoothness;
+            if (SkeletonLowerBound - Vol >= BandHalfWidth)
+            {
+                bSkelFastZero = true;
+            }
+        }
+        if (!bSkelFastZero)
+        {
+            const float Skel   = Skeleton_SDF(EvalPos);
+            const float g_skel = Skel - Vol;
+            skelWeight = pow(saturate(smoothstep(BandHalfWidth, -BandHalfWidth, g_skel)), Falloff);
+        }
+    }
+
+    // --- Affector operands (Capsule). Analytic segment SDF per affector; no march
+    //     needed. Sum each capsule's band-falloff weight; the engagement saturates
+    //     the total (mirrors RepulsionCS's affWeightSum accumulation). sdSegment(P,A,B)
+    //     - r collapses to the sphere length(P-A)-r when B == A (the default).
+    float affWeight = 0.0;
+    [loop] for (uint ai = 0; ai < SplatSim.NumAffectors; ++ai)
+    {
+        const float4 EA = SplatSim.Affectors[ai];    // (A.xyz, radius.w)
+        const float3 A  = EA.xyz;
+        const float3 B  = SplatSim.AffectorsB[ai].xyz;
+        const float3 PA = EvalPos - A;
+        const float3 BA = B - A;
+        const float  H  = saturate(dot(PA, BA) / max(dot(BA, BA), 1e-12));
+        const float  Aff   = length(PA - BA * H) - EA.w;
+        const float  g_aff = Aff - Vol;
+        affWeight += pow(saturate(smoothstep(BandHalfWidth, -BandHalfWidth, g_aff)), Falloff);
+    }
+
+    EngagementWrite[Idx] = saturate(skelWeight + affWeight);
+}

@@ -1,0 +1,100 @@
+// Gray-Scott reaction-diffusion on a sparse particle cloud.
+// Port of NS_LomasOnSphere ReactionDiffusion scratch module (Niagara HLSL).
+// Discrete Laplacian via neighbor-mean (mean of A/B over 3x3x3 cell neighbors
+// minus self) — adapted to point-cloud topology, not a regular grid stencil.
+
+#include "/Engine/Public/Platform.ush"
+// SplatSim uniform buffer (FSplatSimParams) — explicit generated include required
+// for hand-authored global shaders; not auto-injected.
+#include "/Engine/Generated/UniformBuffers/SplatSim.ush"
+
+Buffer<float4>          Positions;
+Buffer<float>           ActivatorRead;
+Buffer<float>           InhibitorRead;
+RWBuffer<float>         ActivatorWrite;
+RWBuffer<float>         InhibitorWrite;
+StructuredBuffer<int>   CellCounts;
+StructuredBuffer<int>   CellSlots;
+uint3                   Grid_NumCells;
+uint                    Grid_MaxN;
+float4x4                Grid_SimToUnit;
+uint                    NumSplats;
+float                   DeltaTime;
+// Da / Db / FeedRate / KillRate / RDStepScale come from the SplatSim uniform buffer.
+
+#include "/SplatRHI/Private/SplatNeighborGrid.ush"
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint MyExecIndex = DTid.x;
+    if (MyExecIndex >= NumSplats) return;
+
+    const float3 MyPosition  = Positions[MyExecIndex].xyz;
+    const float  MyActivator = ActivatorRead[MyExecIndex];
+    const float  MyInhibitor = InhibitorRead[MyExecIndex];
+
+    // Cell of this particle.
+    float3 UnitPos;
+    SimulationToUnit(MyPosition, Grid_SimToUnit, UnitPos);
+    int MyCellX, MyCellY, MyCellZ;
+    UnitToIndex(UnitPos, MyCellX, MyCellY, MyCellZ);
+    int NumX, NumY, NumZ;
+    GetNumCells(NumX, NumY, NumZ);
+    int MaxN;
+    MaxNeighborsPerCell(MaxN);
+
+    // Accumulate neighbor sums for discrete Laplacian via neighbor-mean.
+    float SumA = 0;
+    float SumB = 0;
+    int Count = 0;
+
+    [loop] for (int dz = -1; dz <= 1; dz++)
+    [loop] for (int dy = -1; dy <= 1; dy++)
+    [loop] for (int dx = -1; dx <= 1; dx++)
+    {
+        int3 NCell = int3(MyCellX + dx, MyCellY + dy, MyCellZ + dz);
+        if (NCell.x < 0 || NCell.x >= NumX ||
+            NCell.y < 0 || NCell.y >= NumY ||
+            NCell.z < 0 || NCell.z >= NumZ) continue;
+
+        int CountIdx;
+        IndexToLinear(NCell.x, NCell.y, NCell.z, CountIdx);
+        int CellCount;
+        GetParticleNeighborCount(CountIdx, CellCount);
+        int Iters = min(CellCount, MaxN);
+
+        [loop] for (int n = 0; n < Iters; n++)
+        {
+            int LinearIdx;
+            NeighborGridIndexToLinear(NCell.x, NCell.y, NCell.z, n, LinearIdx);
+            int NeighborIdx;
+            GetParticleNeighbor(LinearIdx, NeighborIdx);
+            if (NeighborIdx < 0 || NeighborIdx == (int)MyExecIndex) continue;
+            if (NeighborIdx >= (int)NumSplats) continue;
+
+            const float NA = ActivatorRead[NeighborIdx];
+            const float NB = InhibitorRead[NeighborIdx];
+
+            SumA += NA;
+            SumB += NB;
+            Count++;
+        }
+    }
+
+    // Discrete Laplacian via neighbor-mean (mean - self).
+    float MeanA = (Count > 0) ? (SumA / (float)Count) : MyActivator;
+    float MeanB = (Count > 0) ? (SumB / (float)Count) : MyInhibitor;
+    float LapA = MeanA - MyActivator;
+    float LapB = MeanB - MyInhibitor;
+
+    // Gray-Scott reaction-diffusion.
+    float Reaction = MyActivator * MyInhibitor * MyInhibitor;
+    float Dt = DeltaTime * SplatSim.RDStepScale;
+    float NewActivator = MyActivator + Dt * (SplatSim.Da * LapA - Reaction + SplatSim.FeedRate * (1.0 - MyActivator));
+    float NewInhibitor = MyInhibitor + Dt * (SplatSim.Db * LapB + Reaction - (SplatSim.FeedRate + SplatSim.KillRate) * MyInhibitor);
+
+    // Clamp [0,1] for stability.
+    ActivatorWrite[MyExecIndex] = saturate(NewActivator);
+    InhibitorWrite[MyExecIndex] = saturate(NewInhibitor);
+}

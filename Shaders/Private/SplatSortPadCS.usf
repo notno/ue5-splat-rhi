@@ -1,0 +1,23 @@
+// Pad slots [VisibleCount, PaddedCount) with sentinel keys + arbitrary values
+// before the bitonic sort runs. Required because bitonic operates over a
+// power-of-2 range — without explicit sentinels, swaps push real splat indices
+// out of the visible window and replace them with garbage, causing per-frame
+// flicker.
+
+#include "/Engine/Public/Platform.ush"
+
+RWBuffer<uint>          Keys;
+RWBuffer<uint>          Values;
+StructuredBuffer<uint>  VisibleCount;
+
+uint PaddedCount;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= PaddedCount) return;
+    if (i < VisibleCount[0]) return;
+    Keys[i]   = 0xFFFFFFFFu;  // sorts to end of ascending order
+    Values[i] = 0u;            // never drawn (InstanceCount caps at VisibleCount)
+}

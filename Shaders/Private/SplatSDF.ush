@@ -1,0 +1,236 @@
+// Data-driven skeleton SDF — accelerated via BVH-over-edges.
+// Falls back to a linear loop when NumBVHNodes == 0 (skeleton not yet built or
+// edge count below the BVH-worth-it threshold). The linear path keeps the math
+// identical to the pre-BVH implementation so behavior is unchanged in the
+// fallback regime.
+//
+// SDF_AT(P) requires the following to be in scope at the call site:
+//   Buffer<float4> SkeletonEdgesA;   // (A.xyz, ThicknessMultiplier) per edge
+//   Buffer<float4> SkeletonEdgesB;   // (B.xyz, _padding)            per edge
+//   Buffer<float4> BVHNodes;         // 2 float4 per node, layout in SplatBVH.ush
+//   uint           NumEdges;
+//   uint           NumBVHNodes;      // 0 = linear fallback
+//   Buffer<float4> ConvexHullData;   // (dir.xyz, h.w) per supporting direction
+//   uint           ConvexHullK;       // # of directions, 0 = path inactive
+//   uint           SDFSource;         // 0 = skeleton, 1 = convex hull, 2 = baked SDF volume, 3 = smin(volume, skeleton)
+//   Buffer<float>  SDFVolume;         // baked SDF grid, row-major (x fastest), SDFSource==2
+//   uint3          SDFVolumeDims;     // grid resolution per axis; .x == 0 => path inactive
+//   float3         SDFVolumeMin;      // grid origin (world-of-sim); grid coord = (P - Min) * InvCell
+//   float3         SDFVolumeInvCell;  // 1 / cell size per axis
+// BumpRadius + the three role-split smin K's (BevelSmoothness / JointsSmoothness /
+// ProjectionBandWidth) come from the SplatSim uniform buffer (SplatSimParams.h).
+// SDF_AT is the live-side entry point so it sources K from JointsSmoothness; the
+// bake side (SDFBakeCS) goes through SplatBVH_SDF directly with BevelSmoothness.
+
+#pragma once
+
+#include "/SplatRHI/Private/SplatBVH.ush"
+
+// SDF of the convex hull of a point cloud, evaluated via the support-function
+// identity: SDF(x) = max_k (x · dir_k - h_k). Argmax direction is the gradient
+// almost everywhere; finite differences in the caller smooth across argmax
+// ridges where two adjacent half-spaces tie.
+float ConvexHull_SDF(float3 P)
+{
+    float Best = -1e10;
+    [loop] for (uint k = 0; k < ConvexHullK; ++k)
+    {
+        const float4 D = ConvexHullData[k];  // xyz = dir, w = h
+        Best = max(Best, dot(P, D.xyz) - D.w);
+    }
+    return Best;
+}
+
+// Manual trilinear sample of the baked SDF volume (SplatGrowth/SphereUnion Step b.5).
+// Grid is row-major, x fastest: index = (z*Ny + y)*Nx + x. Clamps to the grid edge,
+// so sampling outside the baked bounds returns the nearest boundary distance.
+float SDFVolume_Sample(float3 P)
+{
+    const float3 MaxIdx = float3(SDFVolumeDims) - 1.0;
+    float3 G  = clamp((P - SDFVolumeMin) * SDFVolumeInvCell, 0.0, MaxIdx);
+    int3   I0 = (int3)floor(G);
+    int3   I1 = min(I0 + 1, (int3)MaxIdx);
+    float3 F  = G - (float3)I0;
+
+    const uint Nx = SDFVolumeDims.x;
+    const uint Ny = SDFVolumeDims.y;
+#define SDFVOX(ix,iy,iz) SDFVolume[((uint)(iz) * Ny + (uint)(iy)) * Nx + (uint)(ix)]
+    const float C000 = SDFVOX(I0.x, I0.y, I0.z);
+    const float C100 = SDFVOX(I1.x, I0.y, I0.z);
+    const float C010 = SDFVOX(I0.x, I1.y, I0.z);
+    const float C110 = SDFVOX(I1.x, I1.y, I0.z);
+    const float C001 = SDFVOX(I0.x, I0.y, I1.z);
+    const float C101 = SDFVOX(I1.x, I0.y, I1.z);
+    const float C011 = SDFVOX(I0.x, I1.y, I1.z);
+    const float C111 = SDFVOX(I1.x, I1.y, I1.z);
+#undef SDFVOX
+    const float C00 = lerp(C000, C100, F.x);
+    const float C10 = lerp(C010, C110, F.x);
+    const float C01 = lerp(C001, C101, F.x);
+    const float C11 = lerp(C011, C111, F.x);
+    return lerp(lerp(C00, C10, F.y), lerp(C01, C11, F.y), F.z);
+}
+
+// IQ polynomial smooth-min — matches the inline blend in Skeleton_SDF's edge loop.
+// k > 0 (CPU floors the smin K's above zero). Used by the union path (SDFSource==3).
+float SDF_SMinPoly(float a, float b, float k)
+{
+    const float Delta = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - k * 0.25 * Delta * Delta;
+}
+
+// SplatGrowth/Affectors Step (c) Capsule — combined capsule-affector field:
+// smin-fold of all SplatSim.NumAffectors swept segments, in component-local space.
+// Caller gates on NumAffectors > 0; this helper assumes ≥1 operand is wanted. Uses
+// JointsSmoothness so affectors fillet into each other (and, at the call site, into
+// Skel/Vol) with the same K as skeleton joints. Affectors[i] = (A.xyz, radius.w),
+// AffectorsB[i] = (B.xyz, _). The per-operand SDF is sdSegment(P,A,B) - r (same
+// idiom as Skeleton_SDF's linear fallback); the max(dot(BA,BA),eps) guard makes
+// B == A collapse cleanly to the sphere length(P-A)-r.
+float Affector_SDF(float3 P)
+{
+    const float K = SplatSim.JointsSmoothness;
+    float Accum = 1e10;
+    [loop] for (uint i = 0; i < SplatSim.NumAffectors; ++i)
+    {
+        const float4 EA = SplatSim.Affectors[i];   // (A.xyz, radius.w)
+        const float3 A  = EA.xyz;
+        const float3 B  = SplatSim.AffectorsB[i].xyz;
+        const float  R  = EA.w;
+
+        const float3 PA = P - A;
+        const float3 BA = B - A;
+        const float  H  = saturate(dot(PA, BA) / max(dot(BA, BA), 1e-12));
+        const float  D  = length(PA - BA * H) - R;
+        Accum = (i == 0u) ? D : SDF_SMinPoly(Accum, D, K);
+    }
+    return Accum;
+}
+
+// Skeleton (capsule-union) SDF: BVH-accelerated when available, linear otherwise.
+// Extracted from SDF_AT so the union path can compose it with the baked volume.
+// Live-side path — always uses SplatSim.JointsSmoothness for the K.
+float Skeleton_SDF(float3 P)
+{
+    const float K = SplatSim.JointsSmoothness;
+    if (NumBVHNodes > 0u)
+    {
+        return SplatBVH_SDF(P, K);
+    }
+
+    // Linear fallback (identical math to the pre-BVH implementation).
+    float Accum = 1e10;
+    [loop] for (uint i = 0; i < NumEdges; ++i)
+    {
+        const float4 EA = SkeletonEdgesA[i];
+        const float4 EB = SkeletonEdgesB[i];
+        const float3 A  = EA.xyz;
+        const float3 B  = EB.xyz;
+        const float  R  = EA.w * SplatSim.BumpRadius;
+
+        const float3 PA = P - A;
+        const float3 BA = B - A;
+        const float  H  = saturate(dot(PA, BA) / max(dot(BA, BA), 1e-12));
+        const float  D  = length(PA - BA * H) - R;
+
+        if (i == 0u)
+        {
+            Accum = D;
+        }
+        else
+        {
+            const float Delta = max(K - abs(Accum - D), 0.0) / K;
+            Accum = min(Accum, D) - K * 0.25 * Delta * Delta;
+        }
+    }
+    return Accum;
+}
+
+float SDF_AT(float3 P)
+{
+    // SplatGrowth/FadeConform branch-out — union of the baked berry volume with the
+    // (seed / growing) skeleton: smin so branches fillet into the berry surface. At
+    // t=0 the seed is interior, so the union == the berry until growth pushes a tip
+    // out through the skin. Needs both the volume and skeleton buffers bound (they
+    // already are for RepulsionCS).
+    if (SDFSource == 3u && SDFVolumeDims.x > 0u)
+    {
+        const float Vol = SDFVolume_Sample(P);
+        // Skip the (expensive) skeleton BVH march wherever the baked berry volume
+        // provably dominates the union. SDF_SMinPoly(a,b,k) == min(a,b) once
+        // |a-b| >= k, so smin(Vol, Skel) == Vol whenever Skel >= Vol + k. A cheap
+        // lower bound on Skel from the BVH root AABB lets most deep-interior splats
+        // skip the march: the edge centerlines lie inside the root AABB, each
+        // capsule subtracts radius <= BumpRadius, and the polynomial smin can dip a
+        // further <= JointsSmoothness below the hard min, so
+        //     Skel >= dist(P, rootAABB) - BumpRadius - JointsSmoothness =: SkelLow.
+        // If SkelLow >= Vol + JointsSmoothness the skeleton cannot influence the
+        // union here. The bound matches the traversal's own conservative SkipPad,
+        // so it never wrongly skips. (NumBVHNodes==0 = linear fallback — march.)
+        // SplatGrowth/Affectors — the fast-reject only bounds Skel, not Aff, so it's
+        // unsafe to fire when any affector is live (a near-OPos affector can pull
+        // the composed "Other" well below SkelLow and the union with it). Gate the
+        // skip on NumAffectors == 0; cost is the BVH march for splats that would've
+        // skipped, paid only while the affector path is engaged.
+        const float K_Joints = SplatSim.JointsSmoothness;
+        if (NumBVHNodes > 0u && SplatSim.NumAffectors == 0u)
+        {
+            const float RootDist = SplatBVH_AABBDistance(P, BVHNodes[0].xyz, BVHNodes[1].xyz);
+            const float SkelLow  = RootDist - SplatSim.BumpRadius - K_Joints;
+            if (SkelLow >= Vol + K_Joints)
+            {
+                return Vol;
+            }
+        }
+        // Compose the affector operand: when any affector is live, smin the combined
+        // affector field into Skel before the final smin with Vol. Affectors are
+        // peers of Skel under the union, sharing JointsSmoothness for the fillet K
+        // (see CONTEXT.md / wiki).
+        float Other = Skeleton_SDF(P);
+        if (SplatSim.NumAffectors != 0u)
+        {
+            Other = SDF_SMinPoly(Other, Affector_SDF(P), K_Joints);
+        }
+        return SDF_SMinPoly(Vol, Other, K_Joints);
+    }
+
+    if (SDFSource == 2u && SDFVolumeDims.x > 0u)
+    {
+        return SDFVolume_Sample(P);
+    }
+
+    if (SDFSource == 1u && ConvexHullK > 0u)
+    {
+        return ConvexHull_SDF(P);
+    }
+
+    return Skeleton_SDF(P);
+}
+
+// SplatGrowth/Affectors Step (a) — SDF_AT without the affector smin operand.
+// Used by the per-operand FadeConform: Gated Projection refactor so the skeleton-target Newton
+// march converges to the smin(Vol, Skel) surface independent of affector state.
+// Source-3 union path only; other source modes don't have a meaningful affector
+// composition to strip, so they fall through to SDF_AT semantics.
+float SDF_AT_NoAff(float3 P)
+{
+    if (SDFSource == 3u && SDFVolumeDims.x > 0u)
+    {
+        const float Vol = SDFVolume_Sample(P);
+        const float K_Joints = SplatSim.JointsSmoothness;
+        // Same BVH-root fast-reject SDF_AT uses, but unconditional on affector
+        // (this helper deliberately excludes the affector operand, so the bound
+        // is always safe).
+        if (NumBVHNodes > 0u)
+        {
+            const float RootDist = SplatBVH_AABBDistance(P, BVHNodes[0].xyz, BVHNodes[1].xyz);
+            const float SkelLow  = RootDist - SplatSim.BumpRadius - K_Joints;
+            if (SkelLow >= Vol + K_Joints)
+            {
+                return Vol;
+            }
+        }
+        return SDF_SMinPoly(Vol, Skeleton_SDF(P), K_Joints);
+    }
+    return SDF_AT(P);
+}

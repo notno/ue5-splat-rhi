@@ -1,0 +1,54 @@
+// Cull pass — Reads ProjectedData; atomically appends visible splat
+// indices to VisibleIndices with parallel DepthKeys. Counter goes into
+// VisibleCount; SplatBuildIndirectArgsCS picks it up to fill InstanceCount.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float>           ProjectedData;
+
+RWBuffer<uint>          VisibleIndices;  // identity at idx
+RWBuffer<uint>          DepthKeys;       // depth-encoded key OR sentinel for invisible
+
+float2 ViewportSize;
+float  MinScreenSizePx;
+uint   NumSplats;
+
+// Full 32-bit depth precision — deterministic per-slot cull writes mean each
+// frame's input is identical for a stationary camera, so no tie-breaker needed.
+// Far splats get smaller uint keys (ascending sort = back-to-front). Bucket
+// aliasing from the previous 16-bit packing caused splats to jump during motion;
+// full precision means swaps only happen when actual depths truly cross.
+uint EncodeDepthKey(float z, uint idx)
+{
+    if (z <= 0.0) return 0xFFFFFFFFu;
+    return 0xFFFFFFFFu - asuint(z);
+}
+
+// Deterministic per-splat write: each thread targets its own slot (= idx).
+// Invisible splats get sentinel key (sort to end of array). Avoids atomic-
+// append non-determinism that caused per-frame flicker.
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint idx = DTid.x;
+    if (idx >= NumSplats) return;
+
+    const uint Base = idx * 9;  // ProjectedData stride — see SplatProjectCS.usf
+    const float screenX = ProjectedData[Base + 0];
+    const float screenY = ProjectedData[Base + 1];
+    const float depth   = ProjectedData[Base + 2];
+    const float opacity = ProjectedData[Base + 3];
+    const float cov_uu  = ProjectedData[Base + 4];
+    const float cov_vv  = ProjectedData[Base + 6];
+
+    const float ext = 3.0 * sqrt(max(max(cov_uu, cov_vv), 1e-6));
+
+    bool visible = (depth > 0.0)
+        && (opacity > 0.0)
+        && (ext >= MinScreenSizePx)
+        && (screenX + ext >= 0.0) && (screenX - ext < ViewportSize.x)
+        && (screenY + ext >= 0.0) && (screenY - ext < ViewportSize.y);
+
+    VisibleIndices[idx] = idx;
+    DepthKeys[idx]      = visible ? EncodeDepthKey(depth, idx) : 0xFFFFFFFFu;
+}

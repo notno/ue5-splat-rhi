@@ -1,0 +1,64 @@
+// NeighborGrid3D-shaped read API for ports from Niagara HLSL.
+// Buffers + uniforms must be declared by the including shader.
+//
+// Required externs (uniform names are prefixed `Grid_` so the helper functions
+// can keep the bare names used by Niagara's DI API):
+//
+//   RWStructuredBuffer<int> CellCounts;     // OR StructuredBuffer<int> for read-only consumers
+//   RWStructuredBuffer<int> CellSlots;      // OR StructuredBuffer<int>
+//   uint3   Grid_NumCells;
+//   uint    Grid_MaxN;
+//   float4x4 Grid_SimToUnit;
+//
+// Signatures mirror Niagara's NeighborGrid3D DI so ported RD / Repulsion HLSL
+// bodies can stay near-line-for-line with the Niagara originals — only the
+// leading `NeighborGrid.` qualifier and the `SimToUnit` arg name get dropped.
+
+#pragma once
+
+void SimulationToUnit(float3 WorldPos, float4x4 InSimToUnit, out float3 UnitPos)
+{
+    UnitPos = mul(float4(WorldPos, 1.0f), InSimToUnit).xyz;
+}
+
+void UnitToIndex(float3 UnitPos, out int CellX, out int CellY, out int CellZ)
+{
+    int3 Cell = (int3)floor(UnitPos * float3(Grid_NumCells));
+    CellX = Cell.x;
+    CellY = Cell.y;
+    CellZ = Cell.z;
+}
+
+void GetNumCells(out int X, out int Y, out int Z)
+{
+    X = (int)Grid_NumCells.x;
+    Y = (int)Grid_NumCells.y;
+    Z = (int)Grid_NumCells.z;
+}
+
+void MaxNeighborsPerCell(out int N)
+{
+    N = (int)Grid_MaxN;
+}
+
+void IndexToLinear(int CellX, int CellY, int CellZ, out int Linear)
+{
+    Linear = CellX + CellY * (int)Grid_NumCells.x + CellZ * (int)(Grid_NumCells.x * Grid_NumCells.y);
+}
+
+void NeighborGridIndexToLinear(int CellX, int CellY, int CellZ, int Slot, out int Linear)
+{
+    int CellLinear;
+    IndexToLinear(CellX, CellY, CellZ, CellLinear);
+    Linear = CellLinear * (int)Grid_MaxN + Slot;
+}
+
+void GetParticleNeighborCount(int CellLinear, out int Count)
+{
+    Count = CellCounts[CellLinear];
+}
+
+void GetParticleNeighbor(int SlotLinear, out int NeighborIdx)
+{
+    NeighborIdx = CellSlots[SlotLinear];
+}

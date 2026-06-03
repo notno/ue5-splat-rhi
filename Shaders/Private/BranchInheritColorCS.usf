@@ -1,0 +1,57 @@
+// SplatGrowth/FadeConform act 5 — Branch Coverage appearance pass (a)
+// "berry-flesh-inherit". One-shot per-activation-batch NN search: for each
+// newly-activated reserve splat in [RangeStart, RangeEnd), find the nearest
+// PLY splat (indices [0, BranchSplatStart)) by position and copy its f_dc
+// (CustomData[k*Stride + 0..2]) into BranchInheritedColorWrite[i - BranchSplatStart].
+// Dispatched once per frame from FReactiveSplatViewExtension when the proxy's
+// inherit-watermark trails ActiveSplatCount; brute-force O((Active-Watermark)
+// * BranchSplatStart) but only runs over freshly-activated splats, never re-
+// searches an already-inherited splat — so total work matches lifetime
+// activation count, not per-frame splat count.
+//
+// RepulsionCS act-5 block reads BranchInheritedColor by index and lerps to the
+// stem palette per r.SplatRHI.BranchColorMode + r.SplatRHI.BranchColorTransitionDist.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float4>      PositionsRead;        // .xyz = sim-space position
+Buffer<float>       CustomDataRead;       // SPLAT_CUSTOM_DATA_STRIDE floats/splat; [+0..2] = f_dc (Kerbl-encoded)
+RWBuffer<float4>    BranchInheritedColorWrite;  // sized [NumSplats - BranchSplatStart]; [0..2] = inherited f_dc, [3] reserved
+
+uint    RangeStart;          // first branch splat idx to compute (= proxy watermark)
+uint    RangeEnd;            // one past last (= ActiveSplatCount); RangeEnd <= NumSplats
+uint    BranchSplatStart;    // start of reserve range; PLY splats live in [0, BranchSplatStart)
+uint    NumCustomDataFloats; // stride into CustomDataRead
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint SplatIdx = RangeStart + DTid.x;
+    if (SplatIdx >= RangeEnd) return;
+    if (BranchSplatStart == 0u) return;  // no PLY splats to inherit from (sim mode); shouldn't be dispatched here
+
+    const float3 P = PositionsRead[SplatIdx].xyz;
+
+    // Brute-force NN against the PLY range. With ~50k PLY × ~200 new branch
+    // splats per activation batch this is ~10M ops on the GPU — trivial.
+    uint  BestIdx  = 0u;
+    float BestDist = 3.402823466e+38f;
+    for (uint k = 0u; k < BranchSplatStart; ++k)
+    {
+        const float3 D = PositionsRead[k].xyz - P;
+        const float  d2 = dot(D, D);
+        if (d2 < BestDist)
+        {
+            BestDist = d2;
+            BestIdx  = k;
+        }
+    }
+
+    const uint Base = BestIdx * NumCustomDataFloats;
+    const float3 InheritedDC = float3(
+        CustomDataRead[Base + 0],
+        CustomDataRead[Base + 1],
+        CustomDataRead[Base + 2]);
+
+    BranchInheritedColorWrite[SplatIdx - BranchSplatStart] = float4(InheritedDC, 0.0);
+}

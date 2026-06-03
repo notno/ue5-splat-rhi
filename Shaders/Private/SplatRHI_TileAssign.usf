@@ -1,0 +1,194 @@
+// Step (c)+(d)+(e.2) of Option 3 plumbing — per-splat tile AABB assignment.
+//
+// Two-pass Kerbl-style architecture replacing the v1 fixed-per-tile cap:
+//
+//   Pass 1 (COUNT_ONLY=1):   atomic-increment TileSplatCounts only (no writes).
+//   ---- prefix-sum over TileSplatCounts populates TileSplatOffsets ----
+//   ---- clear TileSplatCounts to 0 (reuse as write cursor) -----------
+//   Pass 2 (COUNT_ONLY=0):   atomic-allocate per-tile slot via TileSplatCounts
+//                            cursor, write to TileSplatEntries[Offset + slot].
+//
+// After Pass 2, TileSplatCounts[t] holds the same value as in Pass 1 — sort
+// and raster passes use it as the per-tile entry count, and TileSplatOffsets[t]
+// as the per-tile base index into the flat global TileSplatEntries buffer.
+//
+// Per-splat AABB budget: each splat's contribution is capped to at most
+// MaxTilesPerSplatBudget tiles, clamped symmetrically around its center tile.
+// This bounds the total entry count so TileSplatEntries can be sized at
+// NumSplats * MaxTilesPerSplatBudget without risk of overrun.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef COUNT_ONLY
+#define COUNT_ONLY 0
+#endif
+
+#ifndef KEEP_THRESHOLD_GATE
+#define KEEP_THRESHOLD_GATE 0  // Option 2 (depth-aware drop) WRITE pass gates by per-tile bucket threshold.
+#endif
+
+// Per-tile entry cap, must match SplatRHI_TileSort.usf's SORT_SIZE.
+// Bitonic sort runs over this many entries per tile; writes past this are dropped.
+#define SORT_SIZE 1024
+
+// NUM_BUCKETS must match SplatRHI_TileHistogram.usf / SplatRHI_TileCutoff.usf.
+#ifndef NUM_BUCKETS
+#define NUM_BUCKETS 64
+#endif
+
+// Type discipline: ProjectedData / VisibleIndices / DepthKeys are TYPED
+// buffers (RWBuffer<T> in SplatProjectCS.usf and SplatCullCS.usf), so we
+// bind them as Buffer<T> here.
+Buffer<float>           ProjectedData;   // 8 floats per splat: [0]=screenX, [1]=screenY, [2]=depth, [3..6]=opacity+Σ2D, [7]=worldExtent
+Buffer<uint>            VisibleIndices;
+Buffer<uint>            DepthKeys;
+
+RWStructuredBuffer<uint>  TileSplatCounts;    // pass 1: count; pass 2: write cursor (reset to 0 between)
+#if !COUNT_ONLY
+StructuredBuffer<uint>    TileSplatOffsets;   // populated by TilePrefixScan
+RWStructuredBuffer<uint2> TileSplatEntries;   // global flat buffer, sized NumSplats * MaxTilesPerSplatBudget
+#endif
+
+// Always declared so the C++ parameter struct binding is uniform across
+// permutations. Only read when KEEP_THRESHOLD_GATE=1 (Option 2 WRITE pass);
+// other permutations bind a 1-element dummy buffer.
+StructuredBuffer<uint>    TileKeepThresholds;
+StructuredBuffer<uint>    DepthMinMax;        // [0] = MinKey (far), [1] = MaxKey (close)
+
+uint  NumSplats;
+int   TileSize;
+int2  TileGridSize;
+uint  MaxTilesPerSplatBudget;
+int   MaxTilesPerSplatRadius;  // floor(sqrt(MaxTilesPerSplatBudget) / 2) — computed on CPU
+int   AspectClamp;             // 0 = square clamp (legacy), 1 = aspect-aware rectangle
+float FocalLengthX;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= NumSplats) return;
+
+    // Use the depth-key sentinel as visibility marker (see RDG Structured Buffer SRV Trap).
+    const uint DepthKey = DepthKeys[i];
+    if (DepthKey == 0xFFFFFFFFu) return;
+
+    const uint SplatIdx = VisibleIndices[i];
+    const float ScreenX     = ProjectedData[SplatIdx * 9 + 0];
+    const float ScreenY     = ProjectedData[SplatIdx * 9 + 1];
+    const float Depth       = ProjectedData[SplatIdx * 9 + 2];
+    const float WorldExtent = ProjectedData[SplatIdx * 9 + 7];
+
+    if (ScreenX < 0.0f || ScreenY < 0.0f || Depth <= 0.0f || WorldExtent <= 0.0f) return;
+
+    const float HalfExtentPxMax = WorldExtent * FocalLengthX / Depth;
+    if (HalfExtentPxMax <= 0.0f) return;
+
+    // Recover tight per-axis pixel half-extents from the projection pass's
+    // stored normalized inverse covariance. WorldExtent is the SQUARE bound
+    // sized from sigmaPxMax (= 3·sqrt(λ_max)) — conservative for any rotation
+    // but wildly overstates the minor axis for anisotropic splats (a 30:1
+    // ellipse gets a 30×30 tile AABB instead of ~30×1, producing the
+    // silhouette staircase). The projection pass stored inv_xy_norm =
+    // (Σ_2D⁻¹)_xy · QuadSpan² (slots 4-6); recover Σ_2D and take per-axis 3σ.
+    // Same math as SplatRHI_PairGen.usf; kept in sync.
+    const float QuadSpan2 = HalfExtentPxMax * HalfExtentPxMax;  // = 9·λ_max
+    const float invUUN    = ProjectedData[SplatIdx * 9 + 4];
+    const float invUVN    = ProjectedData[SplatIdx * 9 + 5];
+    const float invVVN    = ProjectedData[SplatIdx * 9 + 6];
+    const float invUUPx   = invUUN / QuadSpan2;
+    const float invUVPx   = invUVN / QuadSpan2;
+    const float invVVPx   = invVVN / QuadSpan2;
+    const float detInv    = invUUPx * invVVPx - invUVPx * invUVPx;
+    const float det2DPx   = 1.0f / max(detInv, 1e-12f);
+    const float covUUPx   = invVVPx * det2DPx;
+    const float covVVPx   = invUUPx * det2DPx;
+    const float HalfExtentXPx = 3.0f * sqrt(max(covUUPx, 0.0f));
+    const float HalfExtentYPx = 3.0f * sqrt(max(covVVPx, 0.0f));
+
+    const float2 Center = float2(ScreenX, ScreenY);
+
+    // Initial AABB from per-axis 3σ extent, clamped to grid.
+    int2 MinTile = clamp(
+        int2(floor(float2(Center.x - HalfExtentXPx, Center.y - HalfExtentYPx) / float(TileSize))),
+        int2(0, 0), TileGridSize - int2(1, 1));
+    int2 MaxTile = clamp(
+        int2(floor(float2(Center.x + HalfExtentXPx, Center.y + HalfExtentYPx) / float(TileSize))),
+        int2(0, 0), TileGridSize - int2(1, 1));
+
+    // Per-splat budget clamp: keep AABB to ≤ MaxTilesPerSplatBudget tiles by
+    // shrinking symmetrically around the splat's center tile.
+    const int2 ExtentTiles = MaxTile - MinTile + int2(1, 1);
+    if (uint(ExtentTiles.x * ExtentTiles.y) > MaxTilesPerSplatBudget)
+    {
+        int2 CenterTile;
+        int  Rx, Ry;
+        if (AspectClamp != 0)
+        {
+            // Aspect-aware rectangle around the AABB midpoint (matches PairGen):
+            // split the budget by the splat's pixel aspect so anisotropic splats
+            // reach along their long axis. Aspect capped to [1/8, 8].
+            CenterTile = (MinTile + MaxTile) / 2;
+            const float Aspect = clamp(HalfExtentXPx / max(HalfExtentYPx, 1e-4f), 0.125f, 8.0f);
+            const float Bf = (float)MaxTilesPerSplatBudget;
+            Rx = max((int)floor((sqrt(Bf * Aspect) - 1.0f) * 0.5f), 0);
+            Ry = max((int)floor((sqrt(Bf / Aspect) - 1.0f) * 0.5f), 0);
+        }
+        else
+        {
+            CenterTile = int2(Center / float(TileSize));   // legacy screen centroid
+            Rx = MaxTilesPerSplatRadius;
+            Ry = MaxTilesPerSplatRadius;
+        }
+        MinTile = clamp(
+            max(MinTile, CenterTile - int2(Rx, Ry)),
+            int2(0, 0), TileGridSize - int2(1, 1));
+        MaxTile = clamp(
+            min(MaxTile, CenterTile + int2(Rx, Ry)),
+            int2(0, 0), TileGridSize - int2(1, 1));
+    }
+
+#if KEEP_THRESHOLD_GATE
+    // Option 2: normalize DepthKey into [0, NUM_BUCKETS-1] using the per-frame
+    // min/max — same calculation as SplatRHI_TileHistogram.usf, so histogram
+    // bucket counts match the gate's per-splat bucket. Float math avoids uint32
+    // overflow when (MaxKey - MinKey) is large.
+    const uint  Bucket_MinKey = DepthMinMax[0];
+    const uint  Bucket_MaxKey = DepthMinMax[1];
+    const float Bucket_Range  = max(float(Bucket_MaxKey) - float(Bucket_MinKey), 1.0f);
+    const float Bucket_Norm   = saturate((float(DepthKey) - float(Bucket_MinKey)) / Bucket_Range);
+    const uint  Bucket = (uint)min(floor(Bucket_Norm * (float)(NUM_BUCKETS - 1)), (float)(NUM_BUCKETS - 1));
+#endif
+
+    // Iterate the (possibly clamped) AABB and emit to each touched tile.
+    for (int ty = MinTile.y; ty <= MaxTile.y; ++ty)
+    {
+        for (int tx = MinTile.x; tx <= MaxTile.x; ++tx)
+        {
+            const uint TileIdx = uint(ty * TileGridSize.x + tx);
+
+#if KEEP_THRESHOLD_GATE
+            // Drop splats whose bucket is below this tile's keep threshold.
+            // Cutoff pass sized TileSplatCounts to fit kept splats in SORT_SIZE.
+            if (Bucket < TileKeepThresholds[TileIdx]) continue;
+#endif
+
+#if COUNT_ONLY
+            // Pass 1: count only — no entry writes.
+            InterlockedAdd(TileSplatCounts[TileIdx], 1u);
+#else
+            // Pass 2: allocate slot, write entry into the flat buffer at the
+            // tile's prefix-sum offset + local cursor. Cap at SORT_SIZE so
+            // the bitonic sort (workgroup size SORT_SIZE) covers everything.
+            uint LocalIdx;
+            InterlockedAdd(TileSplatCounts[TileIdx], 1u, LocalIdx);
+            if (LocalIdx < (uint)SORT_SIZE)
+            {
+                const uint GlobalIdx = TileSplatOffsets[TileIdx] + LocalIdx;
+                TileSplatEntries[GlobalIdx] = uint2(SplatIdx, DepthKey);
+            }
+            // Else: entry dropped (counter still advanced; sort/raster clamp via min).
+#endif
+        }
+    }
+}

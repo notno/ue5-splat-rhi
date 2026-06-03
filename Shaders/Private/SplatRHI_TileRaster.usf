@@ -1,0 +1,264 @@
+// Steps (e) + (f) of Option 3 plumbing — per-tile Gaussian splat raster with
+// scene-depth occlusion gate.
+//
+// One workgroup per tile (16x16 threads = 256 pixels). Each thread owns
+// exactly one pixel — no inter-thread contention, no atomics on SplatRT.
+// Iterates its tile's depth-sorted entry list FRONT-to-BACK (Kerbl-style),
+// evaluates the 2D Gaussian at the pixel's offset from each splat's screen
+// center, and UNDER-blends premultiplied contributions into a thread-local
+// accumulator.
+//
+// Entries arrive back-to-front sorted (low DepthKey = far, high = close;
+// sort ascending puts far first). We iterate from Count-1 down to 0 so each
+// new splat is BEHIND the accumulator. UNDER blend math:
+//   Accum.rgb += src.rgb * (1 - Accum.α)
+//   Accum.α   += src.α   * (1 - Accum.α)
+// Once Accum.α > 0.99 the remaining (further-back) splats are occluded and
+// we early-out for performance.
+//
+// Normalization: ProjectedData[4..6] store Σ_2D⁻¹ scaled by quadSpanPx² =
+// 9·λ_max (the anisotropic ellipse quad-UV pre-bake from SplatProjectCS.usf). We recover
+// the pixel-space quadHalfExtent as worldExtent × FocalLength.x / depth, so
+// uv = (pixel - splatCenter) / quadHalfExtentPx maps a 3σ ellipse to the
+// [-1, 1] unit square. The stored inverse matrix then evaluates correctly
+// against this normalized uv.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float>  ProjectedData;     // 8 floats per splat (see SplatProjectCS.usf)
+Buffer<float>  ColorEvaluated;    // 3 floats per splat: premultiplied RGB
+
+StructuredBuffer<uint>  TileSplatCounts;
+StructuredBuffer<uint>  TileSplatOffsets;
+StructuredBuffer<uint2> TileSplatEntries;
+
+RWTexture2D<float4> OutSplatRT;
+
+// Step (f) — loose scene-depth bindings. Avoids SceneTexturesCommon.ush + the
+// View UB chain. SceneDepthTexture stores reverse-Z device-space depth in .r;
+// InvDeviceZToWorldZTransform is FSceneView::InvDeviceZToWorldZTransform.
+Texture2D SceneDepthTexture;
+float4    InvDeviceZToWorldZTransform;
+
+int2  SplatRTResolution;
+// SplatRT is allocated at full scene-color extent (= InputColor.Texture.Desc.Extent),
+// while ProjectedData[0,1] (splat center) and the per-tile entry lists live in
+// view-rect-relative coords ([0, ViewRect.Size)). The composite samples SplatRT at
+// texture-absolute UVs derived from InputColor.ViewRect, so the write must be
+// offset by ViewRectMin = View.UnscaledViewRect.Min to land splats at the same
+// texture coords the composite reads them from. Without this offset, any view
+// where ViewRect.Min != (0,0) (editor PIE windows, split-screen, post-resize)
+// produces a constant translation offset between Mode 0 and Mode 1.
+int2  ViewRectMin;
+int   TileSize;
+int2  TileGridSize;
+float FocalLengthX;
+int   VisualizeSceneDepth;
+int   HardGateMode;  // 0 = soft CDF-erf attenuation; 1 = hard cutoff at splat center
+
+// Inlined from /Engine/Private/Common.ush:1379 (ConvertFromDeviceZ). Supports
+// both perspective and orthographic projections via the 4-float transform.
+// Returns view-space-linear depth in world units (positive into screen) —
+// directly comparable to ProjectedData[2].
+float SplatConvertFromDeviceZ(float DeviceZ)
+{
+    return DeviceZ * InvDeviceZToWorldZTransform[0]
+         + InvDeviceZToWorldZTransform[1]
+         + 1.0f / (DeviceZ * InvDeviceZToWorldZTransform[2] - InvDeviceZToWorldZTransform[3]);
+}
+
+// erf approximation — Abramowitz & Stegun 7.1.26, max absolute error ~1.5e-7
+// across the real line. Used by the soft scene-depth gate to evaluate the
+// Gaussian CDF Φ(x; μ, σ) = ½(1 + erf((x − μ) / (σ·√2))) for per-splat
+// volumetric occlusion against opaque scene geometry.
+float SplatErfApprox(float x)
+{
+    // Coefficients from A&S table 7.1.26
+    const float a1 =  0.254829592f;
+    const float a2 = -0.284496736f;
+    const float a3 =  1.421413741f;
+    const float a4 = -1.453152027f;
+    const float a5 =  1.061405429f;
+    const float p  =  0.3275911f;
+
+    const float s = (x < 0.0f) ? -1.0f : 1.0f;
+    const float absX = abs(x);
+    const float t = 1.0f / (1.0f + p * absX);
+    const float y = 1.0f - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-absX * absX);
+    return s * y;
+}
+
+[numthreads(16, 16, 1)]
+void MainCS(uint3 GroupID : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    const int2 TileXY = (int2)GroupID.xy;
+    if (TileXY.x >= TileGridSize.x || TileXY.y >= TileGridSize.y) return;
+
+    // Inner-block loop: TileSize may exceed the 16x16 thread grid. Each of the 256
+    // threads strides over a (TileSize/16)^2 block of pixels so one workgroup covers
+    // the whole tile. Blocks==1 at TileSize 16 => the original 1-pixel-per-thread
+    // baseline. Per-pixel early-outs below are `continue` (next block), not `return`.
+    const int Blocks = max(TileSize / 16, 1);
+    [loop]
+    for (int by = 0; by < Blocks; ++by)
+    [loop]
+    for (int bx = 0; bx < Blocks; ++bx)
+    {
+    // Pixel is view-rect-relative; Dest is the texture-absolute write target.
+    // See ViewRectMin comment at the top for why these differ.
+    const int2 Pixel = TileXY * TileSize + (int2)GTid.xy + int2(bx, by) * 16;
+    const int2 Dest  = Pixel + ViewRectMin;
+    if (Dest.x >= SplatRTResolution.x || Dest.y >= SplatRTResolution.y) continue;
+
+#if SCENE_DEPTH_GATE
+    // Sample scene depth ONCE per thread — per-pixel constant across the splat
+    // loop. Sky pixels live at reverse-Z deviceZ=0; SplatConvertFromDeviceZ maps
+    // that to a very large value, so nothing occludes splats against sky (correct).
+    // Sample at Dest, not Pixel — SceneDepthTexture's content lives at the same
+    // texture-absolute coords as SceneColor, so the depth at a given screen
+    // location must be read using the same offset the splat write uses.
+    const float DeviceZ          = SceneDepthTexture.Load(int3(Dest, 0)).r;
+    const float SceneDepthLinear = SplatConvertFromDeviceZ(DeviceZ);
+
+    // Binding sanity-check viz: bypass raster, encode linearized depth as
+    // 1/depth normalized so near = bright, far = dark, sky → 0. Robust to scene
+    // scale (UE defaults to centimeters): 100 UU (1m) → 1.0, 10000 UU (100m) → 0.01.
+    if (VisualizeSceneDepth != 0)
+    {
+        const float Encoded = (SceneDepthLinear > 0.0f)
+            ? saturate(100.0f / SceneDepthLinear)
+            : 0.0f;
+        OutSplatRT[Dest] = float4(Encoded, 0.0f, 0.0f, 1.0f);
+        continue;
+    }
+#endif
+
+    const uint TileIdx = uint(TileXY.y * TileGridSize.x + TileXY.x);
+    // Per-tile count source depends on sort strategy:
+    //   - Strategies 0/1: clamp at SORT_SIZE — entries past this are dropped
+    //     upstream and would be uninitialized/unsorted from the bitonic sort.
+    //   - Strategy 2 (UNCAPPED=1): global radix sort produces validly ordered
+    //     entries for the whole tile slice. Take Count as-is.
+#if UNCAPPED
+    const uint Count   = TileSplatCounts[TileIdx];
+#else
+    const uint Count   = min(TileSplatCounts[TileIdx], 1024u);
+#endif
+    if (Count == 0u) { OutSplatRT[Dest] = float4(0, 0, 0, 0); continue; }
+
+    const uint Base = TileSplatOffsets[TileIdx];
+    const float2 PixelCenter = float2(Pixel) + 0.5f;
+
+    float4 Accum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Iterate FRONT-to-BACK: entries arrive sorted ascending (back-to-front),
+    // so index Count-1 is the closest splat. Each iteration's splat goes UNDER
+    // the accumulator. Early-out when α saturates (no behind contribution).
+    [loop]
+    for (int iSigned = (int)Count - 1; iSigned >= 0; --iSigned)
+    {
+        if (Accum.a > 0.99f) break;
+
+        const uint i = (uint)iSigned;
+        const uint SplatIdx = TileSplatEntries[Base + i].x;
+        const uint PdBase   = SplatIdx * 9u;
+
+        const float2 SplatCenter = float2(ProjectedData[PdBase + 0u], ProjectedData[PdBase + 1u]);
+        const float  Depth       = ProjectedData[PdBase + 2u];
+        const float  Opacity     = ProjectedData[PdBase + 3u];
+        const float  Inv_uu      = ProjectedData[PdBase + 4u];
+        const float  Inv_uv      = ProjectedData[PdBase + 5u];
+        const float  Inv_vv      = ProjectedData[PdBase + 6u];
+        const float  WorldExtent = ProjectedData[PdBase + 7u];
+        // ProjectedData[PdBase + 8] = view-space σ_z, read only when the soft
+        // gate is active — see SCENE_DEPTH_GATE block below.
+
+        if (Depth <= 0.0f || WorldExtent <= 0.0f) continue;
+
+        // Per-splat depth visibility — 1.0 = fully visible (no occlusion contribution).
+        // The soft gate writes a Gaussian-CDF value in [0,1]; the hard gate writes
+        // either 1.0 (in front of wall) or skips entirely (behind wall).
+        float DepthVisibility = 1.0f;
+#if SCENE_DEPTH_GATE
+        if (HardGateMode != 0)
+        {
+            // Hard cutoff at splat center — splat fully drawn or fully skipped.
+            // Kept available for A/B comparison against the soft path.
+            if (Depth > SceneDepthLinear) continue;
+        }
+        else
+        {
+            // Soft CDF-erf attenuation. The splat's depth distribution is a 1D
+            // Gaussian centered at Depth with std-dev σ_z. The fraction of that
+            // distribution lying in front of the opaque wall at SceneDepthLinear
+            // is the Gaussian CDF evaluated at the wall:
+            //   visible = Φ(z_wall; z_splat, σ_z)
+            //           = ½(1 + erf((z_wall − z_splat) / (σ_z · √2)))
+            // dz > 0 (wall behind splat)  → visibility → 1 (fully drawn).
+            // dz < 0 (wall in front)      → visibility → 0 (occluded).
+            // dz ≈ 0 (wall at splat ctr)  → visibility = 0.5.
+            // The transition width is ~σ_z; for thin splats σ_z is small and
+            // the curve is nearly a step.
+            const float SigmaZ = ProjectedData[PdBase + 8u];
+            const float dz = SceneDepthLinear - Depth;
+            if (SigmaZ > 1e-3f)
+            {
+                // 1.0 / sqrt(2) ≈ 0.70710678
+                DepthVisibility = 0.5f * (1.0f + SplatErfApprox(dz / (SigmaZ * 1.41421356f)));
+            }
+            else
+            {
+                // Degenerate splat (σ_z below numerical floor — e.g. 2DGS disc
+                // viewed edge-on); collapse to a step function at splat center.
+                DepthVisibility = (dz >= 0.0f) ? 1.0f : 0.0f;
+            }
+            if (DepthVisibility < (1.0f / 255.0f)) continue;
+        }
+#endif
+
+        const float QuadHalfPx = WorldExtent * FocalLengthX / Depth;
+        if (QuadHalfPx <= 0.0f) continue;
+
+        const float2 D  = PixelCenter - SplatCenter;
+        // Σ_2D in ProjectedData is in image-space Y-up convention (Jacobian's image-Y
+        // matches view-Y = +up in UE), but PixelCenter/SplatCenter are pixel coords
+        // (Y-down). Flip UV.y so the quadratic form below enters the Σ_2D frame.
+        // Mode 0's vertex factory builds quads with ViewUp = +up so its TexCoord
+        // already lives in Y-up — that path doesn't need this flip.
+        const float2 UV = float2(D.x, -D.y) / QuadHalfPx;
+
+        // Conservative axis-aligned bound — the 3σ ellipse fits inside [-1,1]².
+        if (abs(UV.x) > 1.0f || abs(UV.y) > 1.0f) continue;
+        // const float Quad = 9.0f * (UV.x * UV.x + UV.y * UV.y); 
+        
+        const float Quad = Inv_uu * UV.x * UV.x
+                         + 2.0f * Inv_uv * UV.x * UV.y
+                         + Inv_vv * UV.y * UV.y;
+        if (Quad < 0.0f) continue;  // degenerate / numerical noise
+
+        const float G = exp(-0.5f * Quad);
+        if (G < (1.0f / 255.0f)) continue;  // sub-quantization-step contribution
+
+        // DepthVisibility folds into Alpha multiplicatively. Soft-gated splats
+        // sitting half-behind a wall contribute the front-half-fraction of their
+        // opacity, exactly as if they were physically a Gaussian density along z.
+        const float Alpha = saturate(Opacity * G * DepthVisibility);
+        const uint  CeBase = SplatIdx * 3u;
+
+        // ColorEvaluated is already premultiplied by opacity (see cascade source);
+        // multiply by G for per-pixel coverage.
+        const float3 PremultRGB = float3(
+            ColorEvaluated[CeBase + 0u],
+            ColorEvaluated[CeBase + 1u],
+            ColorEvaluated[CeBase + 2u]) * G;
+
+        // Premultiplied UNDER blend (front-to-back accumulation):
+        // src goes BEHIND current Accum, weighted by Accum's transmittance.
+        const float Transmittance = 1.0f - Accum.a;
+        Accum.rgb = Accum.rgb + PremultRGB * Transmittance;
+        Accum.a   = Accum.a   + Alpha       * Transmittance;
+    }
+    // Accum.rgb = min(Accum.rgb, 0.5f);  // tonemap-skip diagnostic: cap bright peaks
+    OutSplatRT[Dest] = Accum;
+    }  // inner-block loop (bx, by)
+}

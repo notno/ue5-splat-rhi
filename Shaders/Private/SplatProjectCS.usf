@@ -1,0 +1,795 @@
+// Projection pass — 3DGS. Per splat: project 3D Gaussian Σ_local =
+// R · diag(s²) · Rᵀ through world → view → screen, producing a 2D screen-space
+// covariance Σ_2D = J · (V·W) · Σ · (V·W)ᵀ · Jᵀ. Writes to a per-splat 8-float
+// ProjectedData record that the cull / sort / draw passes consume.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float4> Positions;
+Buffer<float4> Rotations;     // quaternion (x, y, z, w)
+Buffer<float4> Scales;        // (σx, σy, σz, _) — σz = 0 sentinel for 2DGS
+Buffer<float>  CustomData;    // 8 floats/splat; static-asset mode: [0..2]=raw f_dc RGB, [3]=opacity
+Buffer<float>  SHRestCoefs;   // 45 floats/splat (degree 1+2+3); empty SRV if HasSHRest=0
+
+RWBuffer<float> ProjectedData;    // 8 floats/splat output
+RWBuffer<float> ColorEvaluated;   // 3 floats/splat: premultiplied RGB in gamma-encoded (display-referred) space
+
+// LocalToWorld is actually LocalToTranslatedWorld — the asset-local-to-TWS transform with
+// PreViewTranslation pre-applied in double precision on the C++ side. ViewMatrix is the
+// TranslatedWorldToView matrix. Both live in Translated World Space so the position+depth
+// math agrees with the standard UE rendering path (Mode 0 VF, scene-depth gate).
+// The matrix names are kept as-is to minimize shader-side churn; the convention is the
+// only change.
+float4x4 LocalToWorld;
+float4x4 ViewMatrix;
+float4x4 ProjMatrix;
+float2   ViewportSize;          // pixels
+float2   FocalLength;           // pixels — (focal_x, focal_y) derived from projection
+uint     NumSplats;
+uint     NumCustomDataFloats;
+// Phase 2B branch-coverage noise jitter gate. Splats at idx >= BranchSplatStart get
+// their activation-baked Scales/Rotations perturbed by a position-keyed value noise
+// every frame; PLY splats (idx < BranchSplatStart) keep their captured covariance
+// untouched. Set to NumSplats when the branch path is inactive so the test never
+// fires. (Phase 2A removed this uniform; Phase 2B reintroduces it solely as the
+// jitter gate — the covariance math itself is unified between PLY and branch.)
+uint     BranchSplatStart;
+float    BranchNoiseFrequency;   // cycles per world cm
+float    BranchSizeJitter;       // [0,1] sigma multiplier amplitude
+float    BranchTiltJitter;       // [0,1] tilt amplitude (× π/4 = 45°)
+uint     HasSHRest;           // 1 = SHRestCoefs is populated, evaluate degree 1+2+3
+uint     SHMaxDegree;         // debug clamp 0..3; effective degree = min(SHMaxDegree, HasSHRest ? 3 : 0).
+                              //   0 = DC only (collapses to f_dc·SH_C0 + 0.5 — flat per-splat color)
+                              //   1 = + degree-1 (low-band view-dependence)
+                              //   2 = + degree-2
+                              //   3 = + degree-3 (full Kerbl)
+                              // Driven by r.SplatRHI.SHMaxDegree.
+uint     SHDebugMode;         // post-eval debug viz mode for the per-channel SH result.
+                              //   0 = normal: max(0, SH_eval + 0.5) per channel (Kerbl)
+                              //   1 = no clamp: (SH_eval + 0.5) — negative values bleed through;
+                              //       isolates per-channel asymmetry × clamp interactions
+                              //   2 = signed viz: (SH_eval * 0.5 + 0.5) — mid-gray = zero eval,
+                              //       bright = positive, dark = negative; shows sign spatially
+                              // Driven by r.SplatRHI.SHDebug.
+uint     SHPermutation;       // f_rest load-time permutation. Stylized-rendering toy: misreading
+                              // Kerbl's per-channel-flattened layout produces characteristic
+                              // chromatic-aberration / dichroic looks "for free".
+                              //   0 = Canonical    Kerbl per-channel-flattened (correct)
+                              //   1 = Interleaved  3*k + {R,G,B} — the original strawberry bug
+                              //   2 = Random       per-frame Wang-hashed shuffle within 45-block
+                              //   3 = ChannelSwap  fixed R↔B
+                              //   4 = ReverseSH    flip the 15 coefs within each channel (k → 14-k)
+                              //   5 = ChannelShift channel offset rotates with k: (c + k%3) % 3
+                              // Driven by r.SplatRHI.SHPermutation.
+uint     SHPermutationSeed;   // per-frame seed for SHPermutation==2 Random. Driven by View.FrameNumber.
+                              // Ignored by other modes; always plumbed for shader-param-block simplicity.
+uint     SHColorXform;        // post-eval color transform on the per-splat (r,g,b). Two families:
+                              // (a) stylized view-driven hue effects (1..5):
+                              //   0 = None         passthrough (default)
+                              //   1 = Iridescent   view-direction-driven luma-preserving hue rotation (oil slick)
+                              //   2 = ChromAb      per-channel angular modulation — color-fringed splats
+                              //   3 = Solarize     invert any premultiplied channel above 0.5 (anti-highlights)
+                              //   4 = WaveColor    hue rotated by sin(dot(worldpos, k) + time) — 3D rainbow flow
+                              //   5 = NegSHFlip    flip channel where raw SH eval was negative (zero-crossing edges)
+                              // (b) gamma-uncorrection comparison modes (6..7) — push gamma-space splats toward
+                              //     linear; useful as runtime alternative to PP-volume Midtones Gamma:
+                              //   6 = Cheap2       linear ≈ c·c (one mul; classic "gamma 2.0" approximation)
+                              //   7 = PiecewiseSRGB true sRGB inverse OETF (branch + pow, exact)
+                              // Driven by r.SplatRHI.SHColorXform.
+float    ColorXformTime;      // world-time seconds for SHColorXform==4 WaveColor and SHVolumeXform animation.
+                              // Ignored by static modes; always plumbed for shader-param-block simplicity.
+uint     SHVolumeXform;       // position-driven volumetric color animation on the per-splat (r,g,b). Applied
+                              // BEFORE SHColorXform so view-driven stylization can layer on top. Couples with
+                              // 3DGS subsurface-like depth integration — deeper splats glow through outer ones.
+                              //   0 = None             passthrough (default)
+                              //   1 = RadialPulse      sin(|posLocal| · k - t · v) — wave emanates from asset origin
+                              //   2 = LavaLamp         3D value-noise drifting along +Z over time
+                              //   3 = AnisotropicFlow  sin(dot(posLocal, axisZ) · k - t · v) — vertical color sweep
+                              //   4 = FresnelInsideOut near-side/far-side phase split via dot(view, radial) — SSS bleed
+                              // Driven by r.SplatRHI.SHVolumeXform.
+float    SHXformStrength;     // shared strength scaler for SHColorXform stylized modes (1..5), all SHVolumeXform
+                              // modes, and SHBandMod modes. Default 1.0. Range typically 0..3. Push UP when
+                              // post-process volumes darken midtones (Gamma < 1 in UE).
+                              // Driven by r.SplatRHI.SHColorXformStrength.
+uint     SHBandMod;           // per-band SH amplitude modulation. Inside-the-eval frequency-domain modulation —
+                              // animates which SH bands (degree 0/1/2/3) contribute at each moment, changing the
+                              // splat's view-dependent appearance pattern over time. Unique vs the other xforms:
+                              // this is the only one that modulates the directional behaviour, not just the color.
+                              //   0 = None                  bf = (1,1,1,1) — passthrough (default)
+                              //   1 = PulseHighlights       degree-3 (specular) amplitude pulses sin(2t)
+                              //   2 = BreatheBaseLight      degree-1 (directional gradient) amplitude pulses sin(t)
+                              //   3 = SequentialBands       degrees 1/2/3 oscillate 120° out of phase
+                              //   4 = VerticalBandSweep     bands modulated by sin(posLocal.z·k - t + bandPhase)
+                              //   5 = RippleFromCore        bands modulated by sin(|posLocal|·k - t + bandPhase)
+                              //   6 = ContinuousDegreeSweep effective degree d = 1.5 + 1.5·sin(t); bands fade in/out
+                              // SHXformStrength lerps from identity toward the computed bf.
+                              // Driven by r.SplatRHI.SHBandMod.
+float3   CameraPosWorld;      // world-space camera position for view-direction calc
+// Row-vector convention (out = in · M): pulls a UE-world direction back into the
+// asset's original frame for SH evaluation. Identity when the PLY was imported with
+// BasisTransform=Identity; non-identity for FlipY / Rotate90X imports, where the
+// parser rotated positions+quaternions but left SH coefs in their original frame.
+float4x4 SHBasisInverse;
+
+// Convert quaternion (x, y, z, w) → 3x3 rotation matrix (column-major HLSL).
+float3x3 QuatToMat3(float4 q)
+{
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    // HLSL float3x3 with float3x3(row0, row1, row2) — initializer lists rows.
+    return float3x3(
+        1 - 2 * (yy + zz),  2 * (xy - wz),       2 * (xz + wy),
+        2 * (xy + wz),      1 - 2 * (xx + zz),   2 * (yz - wx),
+        2 * (xz - wy),      2 * (yz + wx),       1 - 2 * (xx + yy));
+}
+
+// ---- Phase 2B branch-coverage noise jitter helpers ----
+// Position-keyed deterministic noise that perturbs branch-splat Scales / Rotations
+// at projection time, so already-active splats also respond to live tweaks.
+
+// 3D integer-position hash → uint. Wang-style two-mix. The constants are arbitrary
+// odd primes; what matters is good avalanche between input bits and output bits.
+uint Hash3D(int3 p)
+{
+    uint h = (uint)p.x * 0x8da6b343u
+           ^ (uint)p.y * 0xd8163841u
+           ^ (uint)p.z * 0xcb1ab31fu;
+    h = (h ^ (h >> 13)) * 0x27d4eb2du;
+    return h ^ (h >> 16);
+}
+
+// 3D value noise in [-1, 1]. Cheap and deterministic — hashes the 8 surrounding
+// integer lattice corners, smooth-interpolates with smoothstep on the fractional
+// part. ~15 ops + 8 hash calls. Spatial continuity > strict band-limit; for the
+// branch-splat appearance pass that's the right trade. Distinct from the older
+// [0,1] `ValueNoise3D` further down (used by the SH lava-lamp color xform) —
+// signed centering matters here so the σ jitter can swing both ways.
+float BranchValueNoise3D(float3 p)
+{
+    const int3   ip = int3(floor(p));
+    const float3 fp = p - float3(ip);
+    const float3 sp = fp * fp * (3.0 - 2.0 * fp);  // smoothstep weights
+
+    // Hash 8 corners, normalize each to [-1,1].
+    #define CORNER(dx, dy, dz) (float(Hash3D(ip + int3(dx, dy, dz)) & 0xFFFFu) * (2.0 / 65535.0) - 1.0)
+    const float c000 = CORNER(0,0,0), c100 = CORNER(1,0,0);
+    const float c010 = CORNER(0,1,0), c110 = CORNER(1,1,0);
+    const float c001 = CORNER(0,0,1), c101 = CORNER(1,0,1);
+    const float c011 = CORNER(0,1,1), c111 = CORNER(1,1,1);
+    #undef CORNER
+
+    const float x00 = lerp(c000, c100, sp.x);
+    const float x10 = lerp(c010, c110, sp.x);
+    const float x01 = lerp(c001, c101, sp.x);
+    const float x11 = lerp(c011, c111, sp.x);
+    const float y0  = lerp(x00,  x10,  sp.y);
+    const float y1  = lerp(x01,  x11,  sp.y);
+    return lerp(y0, y1, sp.z);
+}
+
+// Axis-angle (axis assumed unit) → quaternion (x, y, z, w).
+float4 QuatFromAxisAngle(float3 axis, float angle)
+{
+    // NOTE: `half` is a reserved HLSL type name — use `halfAngle`.
+    const float halfAngle = 0.5 * angle;
+    const float s = sin(halfAngle);
+    return float4(axis * s, cos(halfAngle));
+}
+
+// Hamilton product, (x, y, z, w) convention. q = a ⊗ b means first apply b then a
+// when both rotations act on a vector via the same convention as QuatToMat3.
+float4 QuatMul(float4 a, float4 b)
+{
+    return float4(
+        a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz),
+        a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// Standard Kerbl SH basis constants.
+static const float SH_C0 = 0.28209479177387814;
+static const float SH_C1 = 0.4886025119029199;
+static const float SH_C2[5] = {
+    1.0925484305920792,
+   -1.0925484305920792,
+    0.31539156525252005,
+   -1.0925484305920792,
+    0.5462742152960396
+};
+static const float SH_C3[7] = {
+   -0.5900435899266435,
+    2.890611442640554,
+   -0.4570457994644658,
+    0.3731763325901154,
+   -0.4570457994644658,
+    1.445305721320277,
+   -0.5900435899266435
+};
+
+// Evaluate SH degree 0+1+2+3 for one RGB channel, returning each band's
+// contribution separately so the caller can apply per-band amplitude
+// modulators (SHBandMod). `dir` is the unit view direction (camera → splat
+// in world space). `dc` is the f_dc coefficient for this channel; `rest` is
+// a 15-float slice of f_rest_* coefficients for this channel laid out as one
+// channel of the per-splat 45-float block.
+//
+// Each `band*` out-param is the raw band expansion (NO +0.5 Kerbl offset).
+// Callers sum bands (typically with modulators), then add the offset AND
+// apply the per-channel clamp themselves — keeps the offset/clamp logic at
+// the call site where r.SplatRHI.SHDebug can intercept it.
+void EvalSHChannelBanded(float3 dir, float dc, float rest[15],
+                         out float band0, out float band1, out float band2, out float band3)
+{
+    band0 = SH_C0 * dc;
+    band1 = 0.0;
+    band2 = 0.0;
+    band3 = 0.0;
+    // HasSHRest gates whether the asset has any f_rest_* at all; SHMaxDegree
+    // is the per-frame debug clamp from r.SplatRHI.SHMaxDegree. effDegree is
+    // the band cap that actually gets evaluated. Nested ifs reuse intermediates.
+    const uint effDegree = (HasSHRest != 0u) ? min(SHMaxDegree, 3u) : 0u;
+    if (effDegree >= 1u)
+    {
+        const float x = dir.x, y = dir.y, z = dir.z;
+        // Degree 1 (3 coefficients).
+        band1 = -SH_C1 * y * rest[0]
+              + SH_C1 * z * rest[1]
+              - SH_C1 * x * rest[2];
+        if (effDegree >= 2u)
+        {
+            const float xx = x*x, yy = y*y, zz = z*z;
+            const float xy = x*y, yz = y*z, xz = x*z;
+            // Degree 2 (5 coefficients).
+            band2 = SH_C2[0] * xy * rest[3]
+                  + SH_C2[1] * yz * rest[4]
+                  + SH_C2[2] * (2.0*zz - xx - yy) * rest[5]
+                  + SH_C2[3] * xz * rest[6]
+                  + SH_C2[4] * (xx - yy) * rest[7];
+            if (effDegree >= 3u)
+            {
+                // Degree 3 (7 coefficients).
+                band3 = SH_C3[0] * y * (3.0*xx - yy) * rest[8]
+                      + SH_C3[1] * xy * z * rest[9]
+                      + SH_C3[2] * y * (4.0*zz - xx - yy) * rest[10]
+                      + SH_C3[3] * z * (2.0*zz - 3.0*xx - 3.0*yy) * rest[11]
+                      + SH_C3[4] * x * (4.0*zz - xx - yy) * rest[12]
+                      + SH_C3[5] * z * (xx - yy) * rest[13]
+                      + SH_C3[6] * x * (xx - 3.0*yy) * rest[14];
+            }
+        }
+    }
+}
+
+void WriteInvalid(uint idx)
+{
+    // Sentinel screen position outside any reasonable viewport; cull rejects.
+    // 9 floats per splat: 8 projection fields + ProjectedData[8] = view-space σ_z
+    // (used by SplatRHI_TileRaster.usf's CDF-erf-based soft scene-depth gate).
+    const uint Base = idx * 9;
+    ProjectedData[Base + 0] = -100000.0;
+    ProjectedData[Base + 1] = -100000.0;
+    ProjectedData[Base + 2] = -1.0;
+    ProjectedData[Base + 3] = 0.0;
+    ProjectedData[Base + 4] = 0.0;
+    ProjectedData[Base + 5] = 0.0;
+    ProjectedData[Base + 6] = 0.0;
+    ProjectedData[Base + 7] = 0.0;
+    ProjectedData[Base + 8] = 0.0;  // σ_z (zero signals degenerate splat in raster)
+    const uint CBase = idx * 3;
+    ColorEvaluated[CBase + 0] = 0.0;
+    ColorEvaluated[CBase + 1] = 0.0;
+    ColorEvaluated[CBase + 2] = 0.0;
+}
+
+// Per-component piecewise sRGB inverse OETF (gamma uncorrection). Exact spec.
+// Branchless via step(); cheap enough to be the default for the precise mode.
+float3 InverseSRGB(float3 c)
+{
+    const float3 lo = c / 12.92f;
+    const float3 hi = pow(max(c + 0.055f, 0.0f) / 1.055f, 2.4f);
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
+// Small-footprint 3D hash → [0,1). From Hugo Elias / Inigo Quilez folklore.
+float Hash3(float3 p)
+{
+    p = frac(p * float3(0.1031f, 0.1030f, 0.0973f));
+    p += dot(p, p.yzx + 33.33f);
+    return frac((p.x + p.y) * p.z);
+}
+
+// 3D value noise with smoothstep interpolation. ~8 hash lookups + trilerp.
+float ValueNoise3D(float3 p)
+{
+    const float3 i = floor(p);
+    const float3 f = frac(p);
+    const float3 u = f * f * (3.0f - 2.0f * f);
+    const float n000 = Hash3(i + float3(0,0,0));
+    const float n100 = Hash3(i + float3(1,0,0));
+    const float n010 = Hash3(i + float3(0,1,0));
+    const float n110 = Hash3(i + float3(1,1,0));
+    const float n001 = Hash3(i + float3(0,0,1));
+    const float n101 = Hash3(i + float3(1,0,1));
+    const float n011 = Hash3(i + float3(0,1,1));
+    const float n111 = Hash3(i + float3(1,1,1));
+    return lerp(
+        lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
+        lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y),
+        u.z);
+}
+
+// Luma-preserving RGB hue rotation. YIQ-style chroma rotation around the
+// Rec.601 luma axis (1,1,1)/√3, expanded into a closed-form 3x3 matrix.
+// `angle` in radians; angle=0 is identity.
+float3 RotateHue(float3 c, float angle)
+{
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+    const float3x3 M = float3x3(
+        0.299 + 0.701*cs + 0.168*sn,   0.587 - 0.587*cs + 0.330*sn,   0.114 - 0.114*cs - 0.497*sn,
+        0.299 - 0.299*cs - 0.328*sn,   0.587 + 0.413*cs + 0.035*sn,   0.114 - 0.114*cs + 0.292*sn,
+        0.299 - 0.300*cs + 1.250*sn,   0.587 - 0.588*cs - 1.050*sn,   0.114 + 0.886*cs - 0.203*sn);
+    return mul(M, c);
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint idx = DTid.x;
+    if (idx >= NumSplats) return;
+
+    const float4 posLocal4 = Positions[idx];
+    const float opacity = CustomData[idx * NumCustomDataFloats + 3];
+
+    // Hard-cull splats whose .w = 0 (dormants / padded slots).
+    if (posLocal4.w <= 0.0)
+    {
+        WriteInvalid(idx);
+        return;
+    }
+
+    // World, view, clip transforms. UE convention is row-vector-on-left
+    // (matches SimulationToUnit and other existing CS shaders): mul(v, M)...
+    const float4 posWorld4 = mul(float4(posLocal4.xyz, 1.0), LocalToWorld);
+    const float4 posView4  = mul(posWorld4, ViewMatrix);
+    const float3 posView   = posView4.xyz;
+
+    // Behind near plane → cull. Near margin avoids divide-by-zero in Jacobian.
+    if (posView.z <= 0.05)
+    {
+        WriteInvalid(idx);
+        return;
+    }
+
+    const float4 posClip = mul(posView4, ProjMatrix);
+    const float2 posNdc  = posClip.xy / posClip.w;
+    // Screen pixels: NDC.x ∈ [-1, 1] → pixel.x ∈ [0, W]; NDC.y inverted.
+    const float2 posScreen = float2(
+        (posNdc.x * 0.5 + 0.5) * ViewportSize.x,
+        (1.0 - (posNdc.y * 0.5 + 0.5)) * ViewportSize.y);
+
+    // Σ_local = R · diag(s²) · Rᵀ.  Stored 3-fold-symmetric; 6 unique entries.
+    // Phase 2A: branch-coverage splats now carry real Scales/Rotations (written at
+    // activation in ActivateReserves_RT) — the previous CustomData[+4] sigma path
+    // and idx>=BranchSplatStart special case are gone.
+    float4 rot   = Rotations[idx];
+    float3 sigma = Scales[idx].xyz;
+
+    // Phase 2B branch-coverage noise jitter. Gated on idx >= BranchSplatStart so PLY
+    // splats keep their captured covariance untouched. Two noise samples at the splat's
+    // local position (offset seeds keep them decorrelated): one scales sigma uniformly,
+    // one tilts the rotation around a deterministic axis perpendicular to the splat's
+    // major axis (= R · +X, the activation tangent). All math local-space; the existing
+    // covariance composition handles LocalToWorld downstream.
+    if (idx >= BranchSplatStart && (BranchSizeJitter > 0.0 || BranchTiltJitter > 0.0))
+    {
+        const float3 np   = posLocal4.xyz * BranchNoiseFrequency;
+        const float  nSize = BranchValueNoise3D(np);                          // [-1, 1]
+        const float  nTilt = BranchValueNoise3D(np + float3(17.3, 41.7, 13.1)); // decorrelate
+        sigma *= (1.0 + BranchSizeJitter * nSize);
+        if (BranchTiltJitter > 0.0)
+        {
+            // Local-space tangent = R · (1,0,0) = first column of QuatToMat3 result.
+            // Build perpendicular: cross with the more-perpendicular world basis hint
+            // to avoid the degenerate (parallel) case.
+            const float3x3 Rbase = QuatToMat3(rot);
+            const float3   tan   = float3(Rbase[0][0], Rbase[1][0], Rbase[2][0]);
+            const float3   hint  = (abs(tan.z) < 0.99) ? float3(0, 0, 1) : float3(1, 0, 0);
+            const float3   perp  = normalize(cross(tan, hint));
+            const float    ang   = BranchTiltJitter * (3.14159265 * 0.25) * nTilt;
+            rot = QuatMul(QuatFromAxisAngle(perp, ang), rot);
+        }
+    }
+
+    const float3x3 R = QuatToMat3(rot);
+
+    // Σ_local[i][j] = Σ_k R[i][k] * s²[k] * R[j][k].
+    // Compute via M = R * diag(s); then Σ_local = M * Mᵀ.
+    const float3x3 M = float3x3(
+        R[0][0] * sigma.x, R[0][1] * sigma.y, R[0][2] * sigma.z,
+        R[1][0] * sigma.x, R[1][1] * sigma.y, R[1][2] * sigma.z,
+        R[2][0] * sigma.x, R[2][1] * sigma.y, R[2][2] * sigma.z);
+    float3x3 SigmaLocal = mul(M, transpose(M));
+
+    // Transform to view space. Row convention: pos_view = pos_local · (W · V).
+    // Composed transform T = W · V. Covariance transforms as Σ_view = Tᵀ · Σ_local · T.
+    const float3x3 W3 = (float3x3)LocalToWorld;
+    const float3x3 V3 = (float3x3)ViewMatrix;
+    const float3x3 T  = mul(W3, V3);
+    const float3x3 SigmaView = mul(transpose(T), mul(SigmaLocal, T));
+
+    // Perspective Jacobian at posView (Kerbl eq. 5):
+    //   J = | f_x/z      0       -f_x·X/z² |
+    //       |    0    f_y/z      -f_y·Y/z² |
+    const float invZ  = 1.0 / posView.z;
+    const float invZ2 = invZ * invZ;
+    const float3 j0 = float3(FocalLength.x * invZ, 0.0, -FocalLength.x * posView.x * invZ2);
+    const float3 j1 = float3(0.0, FocalLength.y * invZ, -FocalLength.y * posView.y * invZ2);
+
+    // Σ_2D = J · Σ_view · Jᵀ. We need 3 unique entries (uu, uv, vv).
+    const float3 r0Sig = mul(j0, SigmaView);
+    const float3 r1Sig = mul(j1, SigmaView);
+    float cov_uu = dot(r0Sig, j0);
+    const float cov_uv = dot(r0Sig, j1);
+    float cov_vv = dot(r1Sig, j1);
+
+    // Mip-Splatting screen-space low-pass + energy compensation.
+    // Add λ to the covariance diagonal — convolves the 2D Gaussian with a
+    // pixel-sized filter so no splat is ever thinner than the grid (kills the
+    // sub-pixel needle aliasing / "fur"). The dilation enlarges the footprint,
+    // so peak opacity must drop by sqrt(detOrig / detDilated) to conserve the
+    // Gaussian's integral — THIS term is what prevents the premultiplied-
+    // accumulation white-out, so dilation can stay at the full Kerbl value.
+    // Without compensation, the dilated splats hold their original peak α and
+    // overlap regions saturate to white; with it, they hold their integral.
+    // kLowPass: covariance-diagonal dilation strength. 0.3 = Kerbl/Mip-Splatting reference
+    // (most anti-aliasing on sub-pixel splats); 0.05 = previous in-repo value, narrower
+    // dilation, less anti-aliasing but also less visual prominence of highly anisotropic
+    // splats (calyx-trichome look). Tunable; energy compensation below keeps brightness
+    // honest at any value.
+    const float kLowPass = 0.05;
+    const float detOrig  = cov_uu * cov_vv - cov_uv * cov_uv;
+    cov_uu += kLowPass;
+    cov_vv += kLowPass;
+
+    // Anisotropic ellipse — Two pre-bakes for the material's quadratic-form
+    // eval over the quad's centered UV in [-1, 1]:
+    //   1. Largest eigenvalue λ_max → quad half-extent = 3·√λ_max (in pixels) tightly bounds the ellipse.
+    //   2. Σ_2D⁻¹ scaled by quadSpanPx² → material can evaluate exp(-½ uᵀ Σ⁻¹ u) with uv in [-1,1]
+    //      directly (no per-pixel pixel-to-UV scaling on the GPU at fragment time).
+    // Degenerate splats (negative or near-zero determinant) get the invalid sentinel — they'd
+    // otherwise produce nan from the inverse + visible artifacts from the unbounded quad.
+    // det2D below is the post-dilation determinant; pairs with detOrig above to feed
+    // the energy-compensation factor opacityComp = sqrt(detOrig / det2D).
+    const float det2D = cov_uu * cov_vv - cov_uv * cov_uv;
+    const float opacityComp = sqrt(max(detOrig, 0.0) / max(det2D, 1e-9));
+    const float effOpacity  = opacity * opacityComp;
+    if (det2D < 1e-6)
+    {
+        WriteInvalid(idx);
+        return;
+    }
+    const float invDet = 1.0 / det2D;
+    const float inv_uu = cov_vv * invDet;
+    const float inv_uv = -cov_uv * invDet;
+    const float inv_vv = cov_uu * invDet;
+
+    const float halfTrace = 0.5 * (cov_uu + cov_vv);
+    const float halfDiff  = 0.5 * (cov_uu - cov_vv);
+    const float discrim   = sqrt(max(halfDiff * halfDiff + cov_uv * cov_uv, 0.0));
+    const float lambdaMax = halfTrace + discrim;
+    const float sigmaPxMax = sqrt(max(lambdaMax, 1e-6));
+    const float quadSpanPx2 = 9.0 * lambdaMax;  // (3·√λ_max)²
+    const float worldExtent = 3.0 * sigmaPxMax * posView.z / max(FocalLength.x, 1.0);
+
+    // 9 floats per splat: 8 projection fields + ProjectedData[8] = view-space σ_z
+    // (used by SplatRHI_TileRaster.usf's CDF-erf-based soft scene-depth gate).
+    const uint Base = idx * 9;
+    ProjectedData[Base + 0] = posScreen.x;
+    ProjectedData[Base + 1] = posScreen.y;
+    ProjectedData[Base + 2] = posView.z;  // sort key
+    ProjectedData[Base + 3] = effOpacity;  // Mip-Splatting energy-compensated α
+    ProjectedData[Base + 4] = inv_uu * quadSpanPx2;  // normalized for quad-UV eval
+    ProjectedData[Base + 5] = inv_uv * quadSpanPx2;
+    ProjectedData[Base + 6] = inv_vv * quadSpanPx2;
+    ProjectedData[Base + 7] = worldExtent;
+    // View-space depth std-dev — the (z,z) element of Σ_view = Tᵀ·Σ_local·T.
+    // The raster shader uses this as the σ in the Gaussian CDF that gives
+    // soft per-splat occlusion against scene depth. Lower-clamped at 1e-9
+    // before sqrt so the value is finite; raster falls back to hard cutoff
+    // for σ_z below ~1e-3 (degenerate / 2DGS-thin-disc end-on case).
+    ProjectedData[Base + 8] = sqrt(max(SigmaView[2][2], 1e-9));
+
+    // -------- SH color: SH evaluation → ColorEvaluated --------
+    // View direction in world space (camera → splat). Kerbl convention.
+    const float3 posWorld3 = posWorld4.xyz / posWorld4.w;
+    const float3 dirWorldUE = normalize(posWorld3 - CameraPosWorld);
+    // SH color (basis correction): pull view direction back into the SH-authored frame so SH coefs
+    // (which the parser did NOT rotate when applying BasisTransform) are sampled
+    // at the direction they were authored for.
+    // Two-step inverse: undo actor rotation (LocalToWorld) THEN undo the parse-
+    // time basis remap (SHBasisInverse). Skipping the first step would cause
+    // degree-1/2/3 SH eval to sample at directions rigidly rotated by the actor's
+    // world rotation — i.e. sheen lands on the wrong side of any non-identity-
+    // rotated actor.
+    // transpose((float3x3)LocalToWorld) is the inverse-rotation only when the
+    // actor has uniform scale (typical); the normalize() handles the leftover
+    // scale magnitude. Non-uniform actor scale would need (M⁻¹)ᵀ — exotic enough
+    // to skip the cost here.
+    const float3 dirAssetLocal = normalize(mul(dirWorldUE, transpose((float3x3)LocalToWorld)));
+    const float3 dirSHFrame    = mul(dirAssetLocal, (float3x3)SHBasisInverse);
+
+    // Raw f_dc per channel (CustomData[0..2] in static-asset mode).
+    const uint CDBase = idx * NumCustomDataFloats;
+    const float dc_r = CustomData[CDBase + 0];
+    const float dc_g = CustomData[CDBase + 1];
+    const float dc_b = CustomData[CDBase + 2];
+
+    // Load 45 f_rest_* coefficients per splat. Kerbl PLY layout is per-channel-
+    // flattened — derived from .transpose(1,2).flatten(1) on a [N,15,3] tensor:
+    // [c0R c1R ... c14R, c0G c1G ... c14G, c0B c1B ... c14B] (channels first, then
+    // SH order). NOT interleaved per-coef. Confirmed via per-asset f_dc dump showing
+    // higher-band contributions permuted into rainbow speckle + chromatic washout.
+    // SHPermutation lets us deliberately *mis*-read the layout for stylized looks.
+    float restR[15], restG[15], restB[15];
+    const uint splatBase = idx * 45;
+    UNROLL
+    for (int k = 0; k < 15; ++k)
+    {
+        uint oR, oG, oB;  // offsets within the 45-float per-splat block
+        switch (SHPermutation)
+        {
+        default:  // 0 Canonical
+            oR = (uint)k;        oG = 15u + (uint)k;  oB = 30u + (uint)k;
+            break;
+        case 1u:  // Interleaved — the original strawberry bug
+            oR = 3u * (uint)k + 0u;
+            oG = 3u * (uint)k + 1u;
+            oB = 3u * (uint)k + 2u;
+            break;
+        case 2u:  // Random — per-frame Wang-hashed shuffle within 45-block
+        {
+            uint h = (uint)k * 2654435761u + idx * 1597334677u + SHPermutationSeed * 374761393u;
+            h ^= (h >> 16); h *= 0x85ebca6bu; h ^= (h >> 13); h *= 0xc2b2ae35u; h ^= (h >> 16);
+            oR = h % 45u;
+            h *= 1597334677u; h ^= (h >> 13);
+            oG = h % 45u;
+            h *= 374761393u;  h ^= (h >> 13);
+            oB = h % 45u;
+            break;
+        }
+        case 3u:  // ChannelSwap — fixed R↔B
+            oR = 30u + (uint)k;  oG = 15u + (uint)k;  oB = (uint)k;
+            break;
+        case 4u:  // ReverseSH — flip the 15 within each channel
+        {
+            const uint kr = 14u - (uint)k;
+            oR = kr;             oG = 15u + kr;        oB = 30u + kr;
+            break;
+        }
+        case 5u:  // ChannelShift — channel offset rotates with k
+        {
+            const uint shift = (uint)k % 3u;
+            const uint offs[3] = { 0u, 15u, 30u };
+            oR = offs[(0u + shift) % 3u] + (uint)k;
+            oG = offs[(1u + shift) % 3u] + (uint)k;
+            oB = offs[(2u + shift) % 3u] + (uint)k;
+            break;
+        }
+        }
+        restR[k] = (HasSHRest != 0) ? SHRestCoefs[splatBase + oR] : 0.0;
+        restG[k] = (HasSHRest != 0) ? SHRestCoefs[splatBase + oG] : 0.0;
+        restB[k] = (HasSHRest != 0) ? SHRestCoefs[splatBase + oB] : 0.0;
+    }
+
+    // Stock Kerbl 3DGS is trained and SH-encoded in gamma (sRGB-encoded perceptual)
+    // space — SH coefficients fit to produce display-referred values directly, and
+    // the reference rasterizer alpha-blends in gamma space. The Option 3 pipeline
+    // (gamma-space SplatRT + post-tonemap composite) preserves this: SH-decoded
+    // values flow through ColorEvaluated unmodified, the raster blends them in
+    // gamma space, and the composite OVER-blends onto already-tonemapped scene
+    // color — UE's sRGB-encode at framebuffer write does NOT fire a second time
+    // on the splat contribution. So no inverse-OETF transform here.
+    // See INRIA issue #1208 for the canonical discussion of gamma vs linear training.
+    // Premultiply by effOpacity (not raw opacity) so ColorEvaluated and
+    // ProjectedData[+3] stay matched — desync produces a different blending
+    // artifact under the raster's premultiplied OVER math.
+    // EvalSHChannelBanded returns each band's raw contribution (no +0.5); the
+    // Kerbl offset and per-channel clamp are applied below so r.SplatRHI.SHDebug
+    // can swap them out for diagnostic viz modes.
+    //
+    // Per-band amplitude modulators (SHBandMod). bf.x..bf.w scale degree 0..3
+    // contributions BEFORE summation. None mode: bf = (1,1,1,1) → identity sum.
+    // Computed once per-splat; same modulator vector applies to all three channels.
+    float4 bf = float4(1.0, 1.0, 1.0, 1.0);
+    if (SHBandMod == 1u)  // PulseHighlights — degree-3 amplitude pulses
+    {
+        bf.w = 0.5 + 0.5 * sin(ColorXformTime * 2.0);
+    }
+    else if (SHBandMod == 2u)  // BreatheBaseLight — degree-1 amplitude breathes
+    {
+        bf.y = 0.5 + 0.5 * sin(ColorXformTime);
+    }
+    else if (SHBandMod == 3u)  // SequentialBands — degrees 1/2/3 oscillate 120° out of phase
+    {
+        bf.y = 0.5 + 0.5 * sin(ColorXformTime);
+        bf.z = 0.5 + 0.5 * sin(ColorXformTime + 2.09439510f);
+        bf.w = 0.5 + 0.5 * sin(ColorXformTime + 4.18879020f);
+    }
+    else if (SHBandMod == 4u)  // VerticalBandSweep — bands activate at different heights, sweeping
+    {
+        const float p = posLocal4.z * 0.3f - ColorXformTime;
+        bf.y = 0.5 + 0.5 * sin(p);
+        bf.z = 0.5 + 0.5 * sin(p + 1.57079632f);  // π/2
+        bf.w = 0.5 + 0.5 * sin(p + 3.14159265f);  // π
+    }
+    else if (SHBandMod == 5u)  // RippleFromCore — bands ripple outward from asset origin
+    {
+        const float rr = length(posLocal4.xyz);
+        const float p = rr * 0.5f - ColorXformTime * 2.0f;
+        bf.y = 0.5 + 0.5 * sin(p);
+        bf.z = 0.5 + 0.5 * sin(p + 1.57079632f);
+        bf.w = 0.5 + 0.5 * sin(p + 3.14159265f);
+    }
+    else if (SHBandMod == 6u)  // ContinuousDegreeSweep — effective degree d ∈ [0,3] cycles via sin
+    {
+        const float d = 1.5f + 1.5f * sin(ColorXformTime);
+        bf.y = saturate(d - 0.0f);
+        bf.z = saturate(d - 1.0f);
+        bf.w = saturate(d - 2.0f);
+    }
+    // Strength lerps from identity (1,1,1,1) toward the computed modulator vector.
+    // At Strength=0: no modulation. At Strength=1: full mode effect. >1: over-modulated
+    // (bands can go negative or exceed 1 — produces inverted-band looks at extremes).
+    bf = lerp(float4(1.0, 1.0, 1.0, 1.0), bf, SHXformStrength);
+
+    float band0_r, band1_r, band2_r, band3_r;
+    float band0_g, band1_g, band2_g, band3_g;
+    float band0_b, band1_b, band2_b, band3_b;
+    EvalSHChannelBanded(dirSHFrame, dc_r, restR, band0_r, band1_r, band2_r, band3_r);
+    EvalSHChannelBanded(dirSHFrame, dc_g, restG, band0_g, band1_g, band2_g, band3_g);
+    EvalSHChannelBanded(dirSHFrame, dc_b, restB, band0_b, band1_b, band2_b, band3_b);
+    const float sh_r = bf.x * band0_r + bf.y * band1_r + bf.z * band2_r + bf.w * band3_r;
+    const float sh_g = bf.x * band0_g + bf.y * band1_g + bf.z * band2_g + bf.w * band3_g;
+    const float sh_b = bf.x * band0_b + bf.y * band1_b + bf.z * band2_b + bf.w * band3_b;
+
+    float r, g, b;
+    if (SHDebugMode == 1u)
+    {
+        // No clamp — negative SH eval passes through, exposing per-channel
+        // asymmetry that the normal clamp would mask.
+        r = (sh_r + 0.5f) * effOpacity;
+        g = (sh_g + 0.5f) * effOpacity;
+        b = (sh_b + 0.5f) * effOpacity;
+    }
+    else if (SHDebugMode == 2u)
+    {
+        // Signed visualization — 0.5 = mid-gray = zero eval, bright = positive,
+        // dark = negative. Channels that disagree on sign show as obvious
+        // chromatic shifts away from gray.
+        r = (sh_r * 0.5f + 0.5f) * effOpacity;
+        g = (sh_g * 0.5f + 0.5f) * effOpacity;
+        b = (sh_b * 0.5f + 0.5f) * effOpacity;
+    }
+    else
+    {
+        // Normal Kerbl pipeline: +0.5 offset, per-channel max-clamp at 0.
+        r = max(0.0f, sh_r + 0.5f) * effOpacity;
+        g = max(0.0f, sh_g + 0.5f) * effOpacity;
+        b = max(0.0f, sh_b + 0.5f) * effOpacity;
+    }
+
+    // ------------------------------------------------------------------
+    // SHVolumeXform — position-driven volumetric color animation. Applied
+    // BEFORE SHColorXform so view-driven stylization can layer on top. With
+    // SSS-like depth integration through opacity, deeper splats' hue choices
+    // bleed through the outer ones — the asset appears to glow from within.
+    // All sub-modes drive RotateHue (luma-preserving), so opacity is unaffected.
+    // SHXformStrength scales the hue-rotation amplitude.
+    // ------------------------------------------------------------------
+    if (SHVolumeXform == 1u)  // RadialPulse — wave emanates from asset origin
+    {
+        // Wavelength ~12.5 UU, period ~3.1 s. Visually a "heartbeat" from the asset core.
+        const float rLocal = length(posLocal4.xyz);
+        const float wave = sin(rLocal * 0.5f - ColorXformTime * 2.0f);
+        const float3 rot = RotateHue(float3(r, g, b), wave * 3.14159265f * SHXformStrength);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+    else if (SHVolumeXform == 2u)  // LavaLamp — 3D noise field drifting upward
+    {
+        // Scale 0.1/UU → noise cells ~10 UU across. Time flow biased +Z (asset-local up).
+        const float3 sampleP = posLocal4.xyz * 0.1f + float3(0.0f, 0.0f, ColorXformTime * 0.5f);
+        const float n = ValueNoise3D(sampleP);
+        const float3 rot = RotateHue(float3(r, g, b), (n - 0.5f) * 2.0f * 3.14159265f * SHXformStrength);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+    else if (SHVolumeXform == 3u)  // AnisotropicFlow — vertical color sweep along asset +Z
+    {
+        // Wavelength ~21 UU along Z, period ~4.2 s. Plane-wave through the asset.
+        const float a = posLocal4.z;
+        const float wave = sin(a * 0.3f - ColorXformTime * 1.5f);
+        const float3 rot = RotateHue(float3(r, g, b), wave * 3.14159265f * SHXformStrength);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+    else if (SHVolumeXform == 4u)  // FresnelInsideOut — near/far split phase via dot(view, radial)
+    {
+        // Near-side (camera-facing) and far-side (occluded, visible through SSS) splats animate
+        // π out of phase. Limb splats interpolate. The depth integration lets the far-side hue
+        // bleed through the near-side, surfacing the SSS-like quality as explicit color animation.
+        const float3 radial = (length(posLocal4.xyz) > 1e-4f) ? normalize(posLocal4.xyz) : float3(0,0,1);
+        const float depthAxis = dot(dirAssetLocal, radial);  // +1 near, 0 limb, -1 far
+        const float t = ColorXformTime * 1.5f;
+        const float nearHue = sin(t);
+        const float farHue = sin(t + 3.14159265f);
+        const float w = saturate(depthAxis * 0.5f + 0.5f);  // 1=near, 0=far
+        const float hue = lerp(farHue, nearHue, w);
+        const float3 rot = RotateHue(float3(r, g, b), hue * 3.14159265f * SHXformStrength);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+
+    // ------------------------------------------------------------------
+    // SHColorXform — view-driven stylized effects (1..5) OR gamma-uncorrection
+    // comparison modes (6..7). Mutually exclusive within this switch; layered
+    // ON TOP of any SHVolumeXform output.
+    // SHXformStrength scales the modulation depth / rotation angle for the
+    // stylized modes (1..5). The gamma modes (6..7) ignore Strength — they're
+    // analytical transforms, scaling them by lerp would be meaningless.
+    // Mode 5 (NegSHFlip) consumes the pre-clamp sh_r/sh_g/sh_b.
+    // ------------------------------------------------------------------
+    if (SHColorXform == 1u)  // Iridescent — view-driven hue rotation, luma preserved
+    {
+        const float angle = dot(dirAssetLocal, float3(0.0, 0.0, 1.0)) * 3.14159265f * SHXformStrength;
+        const float3 rot = RotateHue(float3(r, g, b), angle);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+    else if (SHColorXform == 2u)  // ChromAb — per-channel 120°-phased angular modulation
+    {
+        // Strength scales modulation depth. At Strength=0, passthrough; at 1, original behaviour
+        // (channels scaled by 0..1); at >1, channels can go negative (clamped at 0 for safety).
+        const float phase = dot(dirAssetLocal, float3(0.0, 0.0, 1.0)) * 3.14159265f;
+        const float mR = 1.0f - SHXformStrength * 0.5f * (1.0f - cos(phase + 0.0f));
+        const float mG = 1.0f - SHXformStrength * 0.5f * (1.0f - cos(phase + 2.09439510f));
+        const float mB = 1.0f - SHXformStrength * 0.5f * (1.0f - cos(phase + 4.18879020f));
+        r *= max(0.0f, mR);
+        g *= max(0.0f, mG);
+        b *= max(0.0f, mB);
+    }
+    else if (SHColorXform == 3u)  // Solarize — invert above 0.5 (on premultiplied)
+    {
+        // Strength lerps between original and inverted, above the threshold. Threshold
+        // stays at 0.5; effective inversion depth = Strength.
+        if (r > 0.5f) r = lerp(r, 1.0f - r, SHXformStrength);
+        if (g > 0.5f) g = lerp(g, 1.0f - g, SHXformStrength);
+        if (b > 0.5f) b = lerp(b, 1.0f - b, SHXformStrength);
+    }
+    else if (SHColorXform == 4u)  // WaveColor — sin(dot(worldPos, k) + time) drives hue
+    {
+        const float3 kVec = float3(0.10f, 0.07f, 0.05f);
+        const float kPhase = dot(posWorld4.xyz, kVec) + ColorXformTime;
+        const float3 rot = RotateHue(float3(r, g, b), sin(kPhase) * 3.14159265f * SHXformStrength);
+        r = rot.r; g = rot.g; b = rot.b;
+    }
+    else if (SHColorXform == 5u)  // NegSHFlip — mirror channel where pre-clamp SH was negative
+    {
+        // Strength lerps between original and mirrored channel value.
+        if (sh_r < 0.0f) r = lerp(r, effOpacity - r, SHXformStrength);
+        if (sh_g < 0.0f) g = lerp(g, effOpacity - g, SHXformStrength);
+        if (sh_b < 0.0f) b = lerp(b, effOpacity - b, SHXformStrength);
+    }
+    else if (SHColorXform == 6u)  // Cheap2 — gamma uncorrection via c·c
+    {
+        r = r * r;
+        g = g * g;
+        b = b * b;
+    }
+    else if (SHColorXform == 7u)  // PiecewiseSRGB — true sRGB inverse OETF
+    {
+        const float3 lin = InverseSRGB(float3(r, g, b));
+        r = lin.r; g = lin.g; b = lin.b;
+    }
+
+    const uint CBase = idx * 3;
+    ColorEvaluated[CBase + 0] = r;
+    ColorEvaluated[CBase + 1] = g;
+    ColorEvaluated[CBase + 2] = b;
+}

@@ -1,0 +1,33 @@
+// Step (b) of Option 3 plumbing — writes a centered cyan disc (premultiplied
+// alpha) to SplatRT as a stand-in for the real per-tile splat raster (steps c-e).
+// When composited via SplatRHI_Composite.usf in the SubscribeToPostProcessingPass
+// callback, the disc appears over the scene with gamma-space OVER blending.
+
+#include "/Engine/Public/Platform.ush"
+
+RWTexture2D<float4> OutSplatRT;
+int2                SplatRTResolution;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const int2 Px = (int2)DTid.xy;
+    if (Px.x >= SplatRTResolution.x || Px.y >= SplatRTResolution.y)
+    {
+        return;
+    }
+
+    float2 UV = (float2(Px) + 0.5f) / float2(SplatRTResolution);
+    float2 D  = UV - 0.5f;
+    D.x      *= float(SplatRTResolution.x) / float(SplatRTResolution.y);
+
+    const float R        = length(D);
+    const float Radius   = 0.15f;
+    const float Softness = 0.02f;
+    const float A        = saturate((Radius - R) / Softness);
+
+    // Premultiplied cyan in gamma space — the whole point of Option 3 is that
+    // these values go into SplatRT raw and get composited AFTER the tonemap pass,
+    // so UE's sRGB-encode at framebuffer doesn't fire a second time on them.
+    OutSplatRT[Px] = float4(0.0f, 1.0f, 1.0f, 1.0f) * A;
+}

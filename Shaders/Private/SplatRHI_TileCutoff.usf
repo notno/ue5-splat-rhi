@@ -1,0 +1,81 @@
+// Option 2 (depth-aware drop): per-tile keep-threshold computation.
+//
+// For each tile, scan the depth histogram (built by SplatRHI_TileHistogram.usf)
+// from close (high bucket) to far (low bucket), accumulating counts. Find the
+// lowest bucket K such that sum(buckets[K..NUM_BUCKETS-1]) still fits in
+// SORT_SIZE. Subsequent TileAssign WRITE drops any splat with Bucket < K.
+//
+// Bucket-aligned drop preserves depth consistency across tile boundaries —
+// adjacent tiles arrive at similar K, so the dropped far-splats are the same
+// set, killing the non-deterministic-race grid artifact.
+//
+// Outputs:
+//   - TileKeepThresholds[TileIdx] = K (the keep-threshold; 0 means no drop)
+//   - TileSplatCounts[TileIdx]    = Cumulative kept count (≤ SORT_SIZE)
+//     This OVERWRITES the raw total from histogram pass, so the downstream
+//     prefix-sum scan sizes the flat entry buffer to the post-drop totals.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef NUM_BUCKETS
+#define NUM_BUCKETS 64
+#endif
+#define SORT_SIZE 1024
+
+RWStructuredBuffer<uint> TileSplatCounts;
+StructuredBuffer<uint>   TileDepthHist;
+RWStructuredBuffer<uint> TileKeepThresholds;
+
+uint NumTiles;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint TileIdx = DTid.x;
+    if (TileIdx >= NumTiles) return;
+
+    const uint Total = TileSplatCounts[TileIdx];
+    if (Total <= (uint)SORT_SIZE)
+    {
+        // No drop needed; keep everything.
+        TileKeepThresholds[TileIdx] = 0u;
+        return;
+    }
+
+    // Scan high-to-low (close-to-far), accumulating until adding the next
+    // bucket would exceed SORT_SIZE. That bucket and below are dropped.
+    const uint HistBase = TileIdx * (uint)NUM_BUCKETS;
+    uint Cumulative    = 0u;
+    uint KeepThreshold = 0u;
+
+    [loop]
+    for (int B = NUM_BUCKETS - 1; B >= 0; --B)
+    {
+        const uint BucketCount = TileDepthHist[HistBase + (uint)B];
+        if (Cumulative + BucketCount > (uint)SORT_SIZE)
+        {
+            if (Cumulative == 0u)
+            {
+                // Even the closest single bucket exceeds SORT_SIZE on its own.
+                // Keep it (else the tile renders empty) and accept the
+                // within-bucket race-drop down to SORT_SIZE. The WRITE pass's
+                // cursor clamp handles the truncation; setting Cumulative to
+                // SORT_SIZE here sizes the prefix-sum's flat-buffer slot
+                // correctly.
+                KeepThreshold = (uint)B;
+                Cumulative    = (uint)SORT_SIZE;
+            }
+            else
+            {
+                // Some buckets above already fit. Drop buckets [0..B];
+                // KeepThreshold = B + 1 means "keep buckets ≥ B+1".
+                KeepThreshold = (uint)(B + 1);
+            }
+            break;
+        }
+        Cumulative += BucketCount;
+    }
+
+    TileKeepThresholds[TileIdx] = KeepThreshold;
+    TileSplatCounts[TileIdx]    = Cumulative;
+}

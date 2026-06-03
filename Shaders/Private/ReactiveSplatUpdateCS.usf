@@ -1,0 +1,32 @@
+// Scaffolding test (Phase 0, step 4): pack Activator value into Position.w
+// for VF-side visualization. Velocity update disabled so RD has a stable
+// substrate to develop patterns on. Will re-enable once Repulsion lands.
+//
+// Buffers/uniforms kept around even when unused so the shader compiles
+// against the existing ViewExtension binding set.
+
+#include "/Engine/Public/Platform.ush"
+
+RWBuffer<float4>        Positions;
+Buffer<float4>          Velocities;
+Buffer<float>           ActivatorRead;
+StructuredBuffer<int>   CellCounts;
+StructuredBuffer<int>   CellSlots;
+uint3                   Grid_NumCells;
+uint                    Grid_MaxN;
+float4x4                Grid_SimToUnit;
+uint                    NumSplats;
+float                   DeltaTime;
+
+#include "/SplatRHI/Private/SplatNeighborGrid.ush"
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= NumSplats) return;
+
+    float4 P = Positions[i];
+    P.w = ActivatorRead[i];   // Activator → VF reads .w for splat size modulation
+    Positions[i] = P;
+}

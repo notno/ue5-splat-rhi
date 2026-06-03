@@ -1,0 +1,76 @@
+// Step (e.3) of Option 3 plumbing — bitonic sort per tile in shared memory.
+//
+// One workgroup per tile, SORT_SIZE threads each (one thread per tile slot).
+// Loads up to SORT_SIZE entries into shared memory (pads past Count with
+// sentinel 0xFFFFFFFF), runs bitonic sort by depth key ascending (= back-to-
+// front given cull's 0xFFFFFFFF - asuint(z) idiom), writes sorted entries
+// back. Replaces the v1 single-thread insertion sort whose O(N²) tanked the
+// GPU on dense tiles.
+//
+// Per-tile entry cap: SORT_SIZE (= 1024). TileAssign's WRITE pass and
+// TileRaster both clamp to this; entries past the cap are dropped (silently).
+//
+// Bitonic sort properties:
+//   - O(SORT_SIZE * log²(SORT_SIZE)) work, O(log²(SORT_SIZE)) parallel depth
+//   - Data-oblivious comparison network — no warp divergence
+//   - All workgroup threads participate; sparse tiles waste threads but the
+//     fixed dispatch shape is simple.
+//   - log²(1024) = 100 parallel rounds per tile.
+
+#include "/Engine/Public/Platform.ush"
+
+#define SORT_SIZE 1024  // must be power of 2
+
+StructuredBuffer<uint>    TileSplatCounts;
+StructuredBuffer<uint>    TileSplatOffsets;
+RWStructuredBuffer<uint2> TileSplatEntries;
+
+uint NumTiles;
+
+groupshared uint2 GShared[SORT_SIZE];
+
+[numthreads(SORT_SIZE, 1, 1)]
+void MainCS(uint3 GroupID : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    const uint TileIdx = GroupID.x;
+    if (TileIdx >= NumTiles) return;
+
+    const uint Tid   = GTid.x;
+    const uint Count = min(TileSplatCounts[TileIdx], (uint)SORT_SIZE);
+    const uint Base  = TileSplatOffsets[TileIdx];
+
+    // Load tile's entries into shared memory; pad past Count with sentinel.
+    // .y = 0xFFFFFFFF sorts to the back (largest depth key).
+    GShared[Tid] = (Tid < Count) ? TileSplatEntries[Base + Tid] : uint2(0u, 0xFFFFFFFFu);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Bitonic sort by .y ascending. Outer loop builds bitonic sequences of
+    // length k; inner loop performs compare-exchange across the network.
+    for (uint k = 2u; k <= (uint)SORT_SIZE; k <<= 1)
+    {
+        for (uint j = k >> 1; j > 0u; j >>= 1)
+        {
+            const uint Partner = Tid ^ j;
+            if (Partner > Tid)
+            {
+                const bool Ascending = (Tid & k) == 0u;
+                const uint2 A = GShared[Tid];
+                const uint2 B = GShared[Partner];
+                const bool Swap = Ascending ? (A.y > B.y) : (A.y < B.y);
+                if (Swap)
+                {
+                    GShared[Tid]     = B;
+                    GShared[Partner] = A;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    // Write back sorted entries (sentinel slots stay untouched in global memory).
+    if (Tid < Count)
+    {
+        TileSplatEntries[Base + Tid] = GShared[Tid];
+    }
+}

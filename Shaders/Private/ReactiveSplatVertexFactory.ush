@@ -1,0 +1,354 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/VertexFactoryCommon.ush"
+
+struct FVertexFactoryInput
+{
+    float2 Corner       : ATTRIBUTE0;
+    uint   VertexId     : SV_VertexID;
+    uint   InstanceId   : SV_InstanceID;
+};
+
+struct FVertexFactoryInterpolantsVSToPS
+{
+    float2 TexCoord : TEXCOORD0;
+    half4  Color    : COLOR0;
+    // Per-particle data sourced from SplatCustomData SRV in the VS; tagged
+    // nointerpolation so all 4 quad verts emit identical values and the PS
+    // reads them as per-particle constants. Routed to FMaterialPixelParameters
+    // via TexCoord slots 1-4 below so material graphs can read them with
+    // standard TexCoord nodes:
+    //   TexCoord[1] = (NeighborCount, Activator)
+    //   TexCoord[2] = (R, Age)
+    //   TexCoord[3] = (SigmaX, SigmaY)
+    //   TexCoord[4] = (Theta, reserved)
+    nointerpolation float4 ParticleData0 : PARTICLEDATA0;
+    nointerpolation float4 ParticleData1 : PARTICLEDATA1;
+#if INSTANCED_STEREO
+    nointerpolation uint PackedEyeIndex : PACKED_EYE_INDEX;
+#endif
+};
+
+struct FVertexFactoryIntermediates
+{
+    float3 WorldPosition;
+    float3 TangentUp;
+    float3 TangentRight;
+    float3 TangentNormal;
+    half4  Color;
+    float4 ParticleData0;  // NeighborCount, Activator, R, Age
+    float4 ParticleData1;  // SigmaX, SigmaY, Theta, reserved
+    FSceneDataIntermediates SceneData;
+};
+
+#include "/Engine/Private/VertexFactoryDefaultInterface.ush"
+
+FPrimitiveSceneData GetPrimitiveData(FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.SceneData.Primitive;
+}
+
+float3 SafeNormalize(float3 V)
+{
+    return V * rsqrt(max(dot(V,V), 0.01));
+}
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
+{
+    FVertexFactoryIntermediates Intermediates;
+#if (VF_USE_PRIMITIVE_SCENE_DATA == 1)
+    Intermediates.SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
+#else
+    Intermediates.SceneData = GetSceneDataIntermediates();
+#endif
+
+    // Gaussian raster pipeline static mode: indirect-instanced draw reads sorted visible indices.
+    // Off: identity passthrough.
+    uint SplatIdx = (ReactiveSplatVF.StaticPipelineMode != 0)
+                  ? ReactiveSplatVF.SplatVisibleIndices[Input.InstanceId]
+                  : Input.InstanceId;
+
+    float4 SplatRaw = ReactiveSplatVF.SplatPositions[SplatIdx];
+    float3 SplatLocal = SplatRaw.xyz;
+    float3 SplatTranslatedWorld = TransformLocalToTranslatedWorld(SplatLocal).xyz;
+
+    // Read 8 floats of per-particle CustomData. Layout matches RepulsionCS:
+    //   [0]=NeighborCount [1]=Activator [2]=R    [3]=Age
+    //   [4]=SigmaX        [5]=SigmaY    [6]=Theta [7]=reserved
+    const uint CDBase = SplatIdx * ReactiveSplatVF.NumCustomDataFloats;
+    Intermediates.ParticleData0 = float4(
+        ReactiveSplatVF.SplatCustomData[CDBase + 0],
+        ReactiveSplatVF.SplatCustomData[CDBase + 1],
+        ReactiveSplatVF.SplatCustomData[CDBase + 2],
+        ReactiveSplatVF.SplatCustomData[CDBase + 3]);
+    Intermediates.ParticleData1 = float4(
+        ReactiveSplatVF.SplatCustomData[CDBase + 4],
+        ReactiveSplatVF.SplatCustomData[CDBase + 5],
+        ReactiveSplatVF.SplatCustomData[CDBase + 6],
+        ReactiveSplatVF.SplatCustomData[CDBase + 7]);
+
+    // Build the splat's local right/up/forward basis. Two modes:
+    //   OrientToSurface == 0 → camera-facing billboard (default).
+    //   OrientToSurface != 0 → align quad plane to SDF surface tangent (OrientFacesOut port).
+    float3 SplatRight;
+    float3 SplatUp;
+    float3 SplatForward;
+    if (ReactiveSplatVF.OrientToSurface != 0)
+    {
+        float3 N = SafeNormalize(ReactiveSplatVF.SplatSurfaceNormals[SplatIdx].xyz);
+        // Pick a stable world-up reference; switch axis when N nearly aligns to it,
+        // so the cross-product doesn't collapse.
+        float3 UpRef = (abs(N.z) < 0.99) ? float3(0, 0, 1) : float3(1, 0, 0);
+        SplatRight   = SafeNormalize(cross(UpRef, N));
+        SplatUp      = cross(N, SplatRight);
+        SplatForward = N;
+    }
+    else
+    {
+        SplatRight   = ResolvedView.ViewRight;
+        SplatUp      = ResolvedView.ViewUp;
+        SplatForward = SafeNormalize(ResolvedView.TranslatedWorldCameraOrigin - SplatTranslatedWorld);
+    }
+
+    // Quad half-extent sized to ~3·σ_max so the Gaussian falloff fits cleanly
+    // inside the rasterized area (3σ contains 99.7%; clamping at the edge
+    // produces visible square seams). SplatScale UPROPERTY is a global multiplier
+    // for tuning. Falls back to Activator-modulated size when σ ≤ 0 — useful
+    // before the sim has populated CustomData, or to suppress invisible splats.
+    float SigmaMax = max(Intermediates.ParticleData1.x, Intermediates.ParticleData1.y);
+    float QuadHalfExtent = (SigmaMax > 1e-4)
+        ? (3.0 * SigmaMax * ReactiveSplatVF.SplatScale)
+        : (ReactiveSplatVF.SplatScale * (0.2f + 1.8f * SplatRaw.w));
+    float Visible = step(ReactiveSplatVF.SplatAlphaThreshold, SplatRaw.w);
+
+    // Gaussian raster pipeline + anisotropic ellipse static override: camera-facing quad sized by projection pass's
+    // pre-baked tight extent (slot [7] = 3·√λ_max in world units). Per-splat ellipse
+    // orientation comes from the normalized Σ_2D⁻¹ in slots [4..6] — material evaluates
+    // exp(-½ uᵀ Σ⁻¹ u) in centered quad-UV, so the camera-aligned quad bounds the rotated
+    // ellipse and the fragment shader handles the orientation.
+    if (ReactiveSplatVF.StaticPipelineMode != 0)
+    {
+        const uint PDBase = SplatIdx * 9;  // ProjectedData stride — see SplatProjectCS.usf
+        QuadHalfExtent = ReactiveSplatVF.SplatProjectedData[PDBase + 7] * ReactiveSplatVF.SplatScale;
+        SplatRight   = ResolvedView.ViewRight;
+        SplatUp      = ResolvedView.ViewUp;
+        SplatForward = SafeNormalize(ResolvedView.TranslatedWorldCameraOrigin - SplatTranslatedWorld);
+        // Repurpose ParticleData1.xyz = (inv_uu_norm, inv_uv_norm, inv_vv_norm) in quad-UV units.
+        // ParticleData1.w left at 0 (reserved).
+        Intermediates.ParticleData1.x = ReactiveSplatVF.SplatProjectedData[PDBase + 4];
+        Intermediates.ParticleData1.y = ReactiveSplatVF.SplatProjectedData[PDBase + 5];
+        Intermediates.ParticleData1.z = ReactiveSplatVF.SplatProjectedData[PDBase + 6];
+        Intermediates.ParticleData1.w = 0.0;
+        Visible = 1.0;
+    }
+
+    float3 Offset = (Input.Corner.x * SplatRight + Input.Corner.y * SplatUp) * QuadHalfExtent * Visible;
+
+    Intermediates.WorldPosition = SplatTranslatedWorld + Offset;
+    Intermediates.TangentRight  = SplatRight;
+    Intermediates.TangentUp     = SplatUp;
+    Intermediates.TangentNormal = SplatForward;
+
+    // VertexColor sourcing — three modes:
+    //   StaticAssetMode != 0      → ParticleData0.rgba carries PLY SH-derived (R, G, B, opacity).
+    //   ColorFromNeighborCount    → lerp NeighborColorLow → High on saturate(NC / Target).
+    //   default                   → white.
+    if (ReactiveSplatVF.StaticAssetMode != 0)
+    {
+        if (ReactiveSplatVF.StaticPipelineMode != 0)
+        {
+            // SH color path: VertexColor from per-frame SH-evaluated color buffer
+            // (computed by SplatProjectCS using view direction).
+            const uint CEBase = SplatIdx * 3;
+            Intermediates.Color = half4(
+                ReactiveSplatVF.SplatColorEvaluated[CEBase + 0],
+                ReactiveSplatVF.SplatColorEvaluated[CEBase + 1],
+                ReactiveSplatVF.SplatColorEvaluated[CEBase + 2],
+                Intermediates.ParticleData0.a);
+        }
+        else
+        {
+            // billboard fallback (Gaussian raster pipeline off): decode DC only in shader since the
+            // projection compute pass isn't running. ParticleData0.rgb holds
+            // raw f_dc; ParticleData0.a holds sigmoid'd opacity.
+            const float SH_C0 = 0.28209479177387814;
+            const float3 dc = float3(
+                saturate(0.5 + Intermediates.ParticleData0.r * SH_C0),
+                saturate(0.5 + Intermediates.ParticleData0.g * SH_C0),
+                saturate(0.5 + Intermediates.ParticleData0.b * SH_C0));
+            const float a = Intermediates.ParticleData0.a;
+            Intermediates.Color = half4(dc * a, a);
+        }
+    }
+    else if (ReactiveSplatVF.ColorFromNeighborCount != 0)
+    {
+        float NC = ReactiveSplatVF.SplatNeighborCounts[Input.InstanceId];
+        float T  = max(ReactiveSplatVF.NeighborTargetCount, 1e-4);
+        float A  = saturate(NC / T);
+        Intermediates.Color = half4(lerp(ReactiveSplatVF.NeighborColorLow, ReactiveSplatVF.NeighborColorHigh, A));
+    }
+    else
+    {
+        Intermediates.Color = half4(1, 1, 1, 1);
+    }
+    return Intermediates;
+}
+
+FMaterialPixelParameters GetMaterialPixelParameters(FVertexFactoryInterpolantsVSToPS Interpolants, float4 SvPosition)
+{
+    FMaterialPixelParameters Result = MakeInitializedMaterialPixelParameters();
+#if NUM_MATERIAL_TEXCOORDS
+    // TexCoord[0] = quad UV (Gaussian falloff input); TexCoord[1..4] carry per-particle data.
+    // The material must opt into 5 Customized UVs to read all channels; unused slots are
+    // safely ignored. Indices past 4 fall back to the quad UV so legacy lookups don't break.
+    UNROLL for (int i = 0; i < NUM_MATERIAL_TEXCOORDS; i++)
+    {
+        if      (i == 0) Result.TexCoords[i] = Interpolants.TexCoord;
+        else if (i == 1) Result.TexCoords[i] = Interpolants.ParticleData0.xy;
+        else if (i == 2) Result.TexCoords[i] = Interpolants.ParticleData0.zw;
+        else if (i == 3) Result.TexCoords[i] = Interpolants.ParticleData1.xy;
+        else if (i == 4) Result.TexCoords[i] = Interpolants.ParticleData1.zw;
+        else             Result.TexCoords[i] = Interpolants.TexCoord;
+    }
+#endif
+    Result.VertexColor = Interpolants.Color;
+    Result.TwoSidedSign = 1;
+    return Result;
+}
+
+FMaterialVertexParameters GetMaterialVertexParameters(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 WorldPosition, float3x3 TangentToLocal, bool bIsPreviousFrame)
+{
+    FMaterialVertexParameters R = (FMaterialVertexParameters)0;
+    R.SceneData = Intermediates.SceneData;
+    R.WorldPosition = WorldPosition;
+    R.VertexColor = Intermediates.Color;
+    R.TangentToWorld = mul(TangentToLocal, GetLocalToWorld3x3());
+    R.PrevFrameLocalToWorld = GetPrimitiveDataFromUniformBuffer().LocalToWorld;
+    return R;
+}
+
+FMaterialVertexParameters GetMaterialVertexParameters(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 WorldPosition, float3x3 TangentToLocal)
+{
+    return GetMaterialVertexParameters(Input, Intermediates, WorldPosition, TangentToLocal, false);
+}
+
+float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return float4(Intermediates.WorldPosition, 1);
+}
+
+float4 VertexFactoryGetRasterizedWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float4 TranslatedWorldPosition)
+{
+    return TranslatedWorldPosition;
+}
+
+float3 VertexFactoryGetPositionForVertexLighting(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 TranslatedWorldPosition)
+{
+    return TranslatedWorldPosition;
+}
+
+FVertexFactoryInterpolantsVSToPS VertexFactoryGetInterpolantsVSToPS(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, FMaterialVertexParameters VertexParameters)
+{
+    FVertexFactoryInterpolantsVSToPS Out;
+    Out.TexCoord = (Input.Corner + 1.0) * 0.5;
+    Out.Color = Intermediates.Color;
+    // nointerpolation slots — all 4 verts emit identical values; PS sees a constant per splat.
+    Out.ParticleData0 = Intermediates.ParticleData0;
+    Out.ParticleData1 = Intermediates.ParticleData1;
+#if INSTANCED_STEREO
+    Out.PackedEyeIndex = 0;
+#endif
+    return Out;
+}
+
+float4 VertexFactoryGetPreviousWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return VertexFactoryGetWorldPosition(Input, Intermediates);
+}
+
+float3x3 VertexFactoryGetTangentToLocal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    float3x3 T;
+    T[0] = Intermediates.TangentRight;
+    T[1] = Intermediates.TangentUp;
+    T[2] = Intermediates.TangentNormal;
+    return T;
+}
+
+float3 VertexFactoryGetWorldNormal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.TangentNormal;
+}
+
+#if INSTANCED_STEREO
+uint VertexFactoryGetEyeIndex(uint InstanceId) { return 0; }
+#endif
+
+float4 VertexFactoryGetTranslatedPrimitiveVolumeBounds(FVertexFactoryInterpolantsVSToPS Interpolants) { return 0; }
+
+// ---------------------------------------------------------------------------
+// H7-8 HWRT spike: minimal RT shader interface. Stubs let WorldGridMaterial
+// compile FPathTracingMaterialCHS / FLumenHardwareRayTracingHitGroupShader
+// against this VF. Shading correctness deferred — spike only measures BLAS
+// build/update cost.
+// ---------------------------------------------------------------------------
+
+#if RAYHITGROUPSHADER || COMPUTESHADER
+FVertexFactoryInput LoadVertexFactoryInputForHGS(uint PrimitiveIndex, uint VertexIndex)
+{
+    FVertexFactoryInput Input = (FVertexFactoryInput)0;
+    Input.Corner = float2(0, 0);
+    Input.VertexId = VertexIndex;
+    Input.InstanceId = PrimitiveIndex;
+    return Input;
+}
+#endif
+
+struct FVertexFactoryRayTracingInterpolants
+{
+    FVertexFactoryInterpolantsVSToPS InterpolantsVSToPS;
+};
+
+FVertexFactoryRayTracingInterpolants VertexFactoryGetRayTracingInterpolants(
+    FVertexFactoryInput Input,
+    FVertexFactoryIntermediates Intermediates,
+    FMaterialVertexParameters VertexParameters)
+{
+    FVertexFactoryRayTracingInterpolants Result = (FVertexFactoryRayTracingInterpolants)0;
+    Result.InterpolantsVSToPS = VertexFactoryGetInterpolantsVSToPS(Input, Intermediates, VertexParameters);
+    return Result;
+}
+
+FVertexFactoryInterpolantsVSToPS VertexFactoryAssignInterpolants(FVertexFactoryRayTracingInterpolants Input)
+{
+    return Input.InterpolantsVSToPS;
+}
+
+// 4-arg accumulating interpolate: O = a*aw + b*bw
+FVertexFactoryRayTracingInterpolants VertexFactoryInterpolate(
+    FVertexFactoryRayTracingInterpolants a, float aw,
+    FVertexFactoryRayTracingInterpolants b, float bw)
+{
+    FVertexFactoryRayTracingInterpolants O;
+    O.InterpolantsVSToPS.TexCoord = a.InterpolantsVSToPS.TexCoord * aw
+                                  + b.InterpolantsVSToPS.TexCoord * bw;
+    O.InterpolantsVSToPS.Color    = a.InterpolantsVSToPS.Color    * aw
+                                  + b.InterpolantsVSToPS.Color    * bw;
+    // RT path: ParticleData fields are stubbed — H7-8 spike defers shading correctness.
+    // All 4 quad verts carry identical values, so degenerate-lerp on either is harmless.
+    O.InterpolantsVSToPS.ParticleData0 = a.InterpolantsVSToPS.ParticleData0;
+    O.InterpolantsVSToPS.ParticleData1 = a.InterpolantsVSToPS.ParticleData1;
+#if INSTANCED_STEREO
+    O.InterpolantsVSToPS.PackedEyeIndex = 0;
+#endif
+    return O;
+}
+
+float2 VertexFactoryGetRayTracingTextureCoordinate(FVertexFactoryRayTracingInterpolants Input)
+{
+    return Input.InterpolantsVSToPS.TexCoord;
+}
+
+float2 GetUV(FVertexFactoryInterpolantsVSToPS Interp, int Index)
+{
+    return Interp.TexCoord;
+}

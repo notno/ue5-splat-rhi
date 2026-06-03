@@ -1,0 +1,79 @@
+// Step (e.2) of Option 3 plumbing — workgroup-parallel exclusive prefix sum
+// over TileSplatCounts → TileSplatOffsets.
+//
+// Two-level scan in a single workgroup, handles up to WORKGROUP_SIZE *
+// ITEMS_PER_THREAD = 8192 elements (NumTiles). 1080p has 8160 tiles; 1440p
+// has ~6500; 4K (32400) would need a multi-workgroup variant — TODO if 4K
+// becomes a target for the diversion.
+//
+// Algorithm:
+//   1. Each thread sequentially scans its ITEMS_PER_THREAD slice; records
+//      per-thread prefix-sums in registers + thread-total in shared memory.
+//   2. Workgroup does Hillis-Steele inclusive scan over the per-thread totals.
+//   3. Each thread reads its predecessor's inclusive total (= its own
+//      exclusive offset) and writes back combined per-element exclusive sums
+//      to TileSplatOffsets.
+//   4. TileSplatOffsets[NumTiles] holds the total entry count (= the buffer
+//      size needed for TileSplatEntries).
+
+#include "/Engine/Public/Platform.ush"
+
+#define WORKGROUP_SIZE  1024
+#define ITEMS_PER_THREAD 8
+
+StructuredBuffer<uint>   TileSplatCounts;
+RWStructuredBuffer<uint> TileSplatOffsets;
+
+uint NumTiles;
+
+groupshared uint LocalTotals[WORKGROUP_SIZE];
+
+[numthreads(WORKGROUP_SIZE, 1, 1)]
+void MainCS(uint3 GTid : SV_GroupThreadID)
+{
+    const uint Tid = GTid.x;
+
+    // Step 1: per-thread sequential scan over ITEMS_PER_THREAD slice.
+    uint LocalPrefix[ITEMS_PER_THREAD];
+    uint LocalAccum = 0u;
+    for (uint k = 0u; k < ITEMS_PER_THREAD; ++k)
+    {
+        const uint Idx = Tid * ITEMS_PER_THREAD + k;
+        const uint Val = (Idx < NumTiles) ? TileSplatCounts[Idx] : 0u;
+        LocalPrefix[k] = LocalAccum;
+        LocalAccum += Val;
+    }
+    LocalTotals[Tid] = LocalAccum;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 2: Hillis-Steele inclusive scan over LocalTotals (1024 entries).
+    for (uint Stride = 1u; Stride < WORKGROUP_SIZE; Stride <<= 1)
+    {
+        const uint Prev = (Tid >= Stride) ? LocalTotals[Tid - Stride] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        LocalTotals[Tid] += Prev;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Step 3: convert inclusive to exclusive for this thread's offset.
+    const uint ThreadExclusiveOffset = (Tid > 0u) ? LocalTotals[Tid - 1u] : 0u;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 4: write back combined exclusive scan.
+    for (uint k = 0u; k < ITEMS_PER_THREAD; ++k)
+    {
+        const uint Idx = Tid * ITEMS_PER_THREAD + k;
+        if (Idx < NumTiles)
+        {
+            TileSplatOffsets[Idx] = ThreadExclusiveOffset + LocalPrefix[k];
+        }
+    }
+
+    // Total entry count goes at index NumTiles (the sentinel slot).
+    if (Tid == WORKGROUP_SIZE - 1u)
+    {
+        TileSplatOffsets[NumTiles] = LocalTotals[WORKGROUP_SIZE - 1u];
+    }
+}

@@ -1,0 +1,49 @@
+// Bitonic sort pass — One dispatch per stage; the CPU loops
+// (log2(PaddedCount))² / 2 dispatches per frame. For NumSplats ≤ ~5M this
+// is bounded sub-millisecond on modern GPUs. Sort order: depth keys ascending
+// (smaller depth = closer to camera). The draw consumes the sorted indices
+// back-to-front by indexing from the END of the visible-count slice.
+//
+// VisibleCount[0] gives the current frame's visible-splat count; the sort
+// operates over slots [0, PaddedCount) where PaddedCount = next-pow-2 ≥
+// VisibleCount. Slots ≥ VisibleCount hold "infinity" keys (0xFFFFFFFF) so they
+// sort to the end and the draw skips them via InstanceCount.
+
+#include "/Engine/Public/Platform.ush"
+
+RWBuffer<uint>          Keys;
+RWBuffer<uint>          Values;
+StructuredBuffer<uint>  VisibleCount;  // unused (kept for binding stability)
+
+uint SortChunk;
+uint SubChunk;
+uint PaddedCount;
+
+// Simple bitonic — assumes Keys/Values fully initialized over [0, PaddedCount).
+// Slots [NumSplats, PaddedCount) pre-padded with sentinel at CreateRTR.
+[numthreads(256, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= PaddedCount) return;
+
+    const uint partner = i ^ SubChunk;
+    if (partner <= i) return;
+    if (partner >= PaddedCount) return;
+
+    const uint kI = Keys[i];
+    const uint kP = Keys[partner];
+
+    const bool ascending = ((i & SortChunk) == 0u);
+    const bool shouldSwap = ascending ? (kI > kP) : (kI < kP);
+
+    if (shouldSwap)
+    {
+        const uint vI = Values[i];
+        const uint vP = Values[partner];
+        Keys[i]         = kP;
+        Keys[partner]   = kI;
+        Values[i]       = vP;
+        Values[partner] = vI;
+    }
+}

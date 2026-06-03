@@ -1,0 +1,48 @@
+// SplatGrowth/SphereUnion Step (b.5) GPU bake. One thread per voxel: evaluate the
+// decimated splat-sphere union SDF (SplatBVH_SDF over the zero-length-edge BVH) and
+// write it to the SDF volume. Replaces the minutes-long CPU bake (far-voxel BVH-
+// pruning collapse); the volume is then sampled O(1) by RepulsionCS (SDFSource 2).
+
+#include "/Engine/Public/Platform.ush"
+// SplatSim uniform buffer (FSplatSimParams) — explicit generated include required;
+// must precede SplatBVH.ush below, which reads SplatSim.BumpRadius.
+#include "/Engine/Generated/UniformBuffers/SplatSim.ush"
+
+// Globals required by SplatBVH.ush. Bake source = decimated spheres as zero-length
+// edges (A == B); the capsule SDF degenerates to |P - pos| - r, and R = EA.w * SplatSim.BumpRadius.
+// BumpRadius comes from the SplatSim uniform buffer (bound C++-side); the smin K
+// is BevelSmoothness here (bake-only role) — passed to SplatBVH_SDF at the call site.
+Buffer<float4>  SkeletonEdgesA;
+Buffer<float4>  SkeletonEdgesB;
+Buffer<float4>  BVHNodes;
+uint            NumEdges;
+uint            NumBVHNodes;
+
+#include "/SplatRHI/Private/SplatBVH.ush"
+
+// Output volume (row-major, x fastest) + grid mapping: pos = BakeMin + float3(coord) / BakeInvCell.
+RWBuffer<float> SDFVolumeOut;
+uint3   BakeDims;
+float3  BakeMin;
+float3  BakeInvCell;
+// Watchdog-safe slab bake: one dispatch covers the linear voxel range
+// [BakeVoxelOffset, BakeVoxelOffset + BakeVoxelCount). The view extension walks a
+// per-proxy cursor across frames so no single GPU submit overruns the TDR timeout
+// (a full one-shot bake over the decimated-sphere BVH was hanging the device).
+uint    BakeVoxelOffset;
+uint    BakeVoxelCount;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint Local = DTid.x;
+    if (Local >= BakeVoxelCount) { return; }
+    const uint Idx = BakeVoxelOffset + Local;
+
+    const uint ix = Idx % BakeDims.x;
+    const uint iy = (Idx / BakeDims.x) % BakeDims.y;
+    const uint iz = Idx / (BakeDims.x * BakeDims.y);
+
+    const float3 P = BakeMin + float3(ix, iy, iz) / BakeInvCell;
+    SDFVolumeOut[Idx] = SplatBVH_SDF(P, SplatSim.BevelSmoothness);
+}

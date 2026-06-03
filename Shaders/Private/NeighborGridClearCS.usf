@@ -1,0 +1,15 @@
+// NeighborGrid3D pass 1 of 2: zero the per-cell particle count.
+// Dispatched at the start of each frame before binning.
+
+#include "/Engine/Public/Platform.ush"
+
+RWStructuredBuffer<int> CellCounts;
+uint TotalCells;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    const uint i = DTid.x;
+    if (i >= TotalCells) return;
+    CellCounts[i] = 0;
+}

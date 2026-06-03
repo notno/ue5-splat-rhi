@@ -1,0 +1,42 @@
+// Option 3 (global radix sort) Pass 3b: re-pack sorted (Key, Value) stream
+// into the existing uint2 TileSplatEntries layout so the raster path is
+// unchanged across all three sort strategies.
+//
+// For strategy 2, the sorted ValueBuffer carries SplatIdx (already in
+// back-to-front depth order per tile). We write each slot as
+//   TileSplatEntries[Slot] = uint2(SplatIdx, CompositeKey)
+// The raster reads .x (SplatIdx). .y stores CompositeKey for diagnostics —
+// the raster doesn't sort or re-key.
+//
+// Sentinel slots (CompositeKey == 0xFFFFFFFF → TileIdx ≥ NumTiles) are
+// skipped — they live past the last valid tile and would never be indexed
+// by the raster (TileSplatOffsets/Counts only point at valid slots).
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"  // GetUnWrappedDispatchThreadId
+
+Buffer<uint> SortedKeys;
+Buffer<uint> SortedValues;
+
+RWStructuredBuffer<uint2> TileSplatEntries;
+
+uint NumTiles;
+uint MaxPairCount;
+uint DepthBits;
+
+// MaxPairCount can exceed the per-dimension dispatch limit (D3D12: 65535 groups),
+// so the C++ side dispatches via GetGroupCountWrapped — we recompute the linear
+// thread index here. Slot may exceed MaxPairCount on the trailing wrap edge;
+// guard with the bounds check.
+[numthreads(64, 1, 1)]
+void MainCS(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
+{
+    const uint Slot = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, 64);
+    if (Slot >= MaxPairCount) return;
+
+    const uint Key     = SortedKeys[Slot];
+    const uint TileIdx = Key >> DepthBits;
+    if (TileIdx >= NumTiles) return;
+
+    TileSplatEntries[Slot] = uint2(SortedValues[Slot], Key);
+}
